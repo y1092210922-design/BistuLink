@@ -1,0 +1,21 @@
+# Build artifacts
+obj/
+dist/
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+
+# Third-party WebView2 static SDK (fetch via scripts/fetch_webview2_sdk.py)
+vendor/webview2/
+
+# Local runtime & OS files
+*.log
+*.cache
+.DS_Store
+Thumbs.db
+.vscode/
+.vs/

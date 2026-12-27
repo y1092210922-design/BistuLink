@@ -1,0 +1,57 @@
+@echo off
+setlocal EnableExtensions
+
+set "ROOT=%~dp0"
+set "OBJDIR=%ROOT%obj"
+set "DISTDIR=%ROOT%dist"
+set "WV2INC=%ROOT%vendor\webview2\include\WebView2.h"
+set "WV2LIB=%ROOT%vendor\webview2\x64\WebView2LoaderStatic.lib"
+
+if not exist "%WV2INC%" (
+  echo [ERROR] Missing WebView2 SDK headers: %WV2INC%
+  echo         Run: python scripts\fetch_webview2_sdk.py
+  exit /b 1
+)
+if not exist "%WV2LIB%" (
+  echo [ERROR] Missing WebView2 static lib: %WV2LIB%
+  echo         Run: python scripts\fetch_webview2_sdk.py
+  exit /b 1
+)
+
+set "VCVARS="
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if exist "%VSWHERE%" (
+  for /f "usebackq delims=" %%I in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
+    if exist "%%I\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%I\VC\Auxiliary\Build\vcvars64.bat"
+  )
+)
+if not defined VCVARS if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS if exist "E:\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=E:\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat"
+
+if not defined VCVARS (
+  echo [ERROR] vcvars64.bat not found. Install Visual Studio Build Tools with C++ x64 workload.
+  exit /b 1
+)
+
+call "%VCVARS%" >nul
+if errorlevel 1 exit /b 1
+
+if not exist "%OBJDIR%" mkdir "%OBJDIR%"
+if not exist "%DISTDIR%" mkdir "%DISTDIR%"
+
+echo [1/2] Compiling resource (embedding ui\index.html)...
+rc /nologo /c 65001 /fo "%OBJDIR%\bistulink.res" "%ROOT%src\bistulink.rc"
+if errorlevel 1 exit /b 1
+
+echo [2/2] Compiling single-file BistuLink.exe...
+cl /nologo /O2 /Os /MT /std:c++17 /DUNICODE /D_UNICODE /utf-8 /EHsc /GL /DNDEBUG /W3 ^
+  /I "%ROOT%vendor\webview2\include" ^
+  /Fo"%OBJDIR%\\" ^
+  "%ROOT%src\core.cpp" "%ROOT%src\webview_host.cpp" "%ROOT%src\tray_app.cpp" ^
+  "%OBJDIR%\bistulink.res" ^
+  /Fe"%DISTDIR%\BistuLink.exe" ^
+  /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF /LIBPATH:"%ROOT%vendor\webview2\x64"
+if errorlevel 1 exit /b 1
+
+echo [OK] Built %DISTDIR%\BistuLink.exe
