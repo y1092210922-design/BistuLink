@@ -659,14 +659,59 @@
     color: #C72C32;
     box-shadow: 0 0 0 1px rgba(229, 72, 77, 0.32);
   }
+  .cn-toast-star {
+    display: none;
+    background: none;
+    border: none;
+    padding: 0;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #171717;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .cn-toast-star.show { display: inline-flex; align-items: center; gap: 3px; }
+  .cn-toast-star:hover { text-decoration: underline; }
 
   .cn-footer {
     padding: 0 18px 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     font-size: 11px;
     color: var(--g-faint);
+  }
+  .cn-footer-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .cn-star-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #FFFFFF;
+    color: #171717;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+  }
+  .cn-star-pill:hover {
+    background: #171717;
+    color: #FFFFFF;
+    border-color: #171717;
+  }
+  .cn-star-pill:active {
+    transform: scale(0.97);
   }
 </style>
 </head>
@@ -807,6 +852,7 @@
       <!-- 反馈条 -->
       <div id="toast" class="cn-toast">
         <span id="toastText"></span>
+        <button id="btnToastStar" class="cn-toast-star" type="button">★ 点个 Star 支持 →</button>
       </div>
 
       <!-- 底部主次操作 -->
@@ -818,7 +864,10 @@
 
     <footer class="cn-footer">
       <span>关闭窗口后自动缩入右下角托盘守护（~3 MB）</span>
-      <span>v1.0.1 · Geist Monochrome</span>
+      <span class="cn-footer-right">
+        <button id="btnFooterStar" class="cn-star-pill" type="button" title="在 GitHub 上给项目点个 Star">☆ Star 开源</button>
+        <span>v1.0.2</span>
+      </span>
     </footer>
   </div>
 
@@ -847,11 +896,13 @@
     }
   }
 
-  function showToast(text, kind, autoHideMs) {
+  function showToast(text, kind, autoHideMs, showStarLink) {
     const el = document.getElementById("toast");
     const t = document.getElementById("toastText");
+    const starBtn = document.getElementById("btnToastStar");
     el.className = "cn-toast show" + (kind ? " " + kind : "");
     t.textContent = text;
+    if (starBtn) starBtn.classList.toggle("show", !!showStarLink);
     if (state.toastTimer) {
       clearTimeout(state.toastTimer);
       state.toastTimer = null;
@@ -859,6 +910,7 @@
     if (autoHideMs && autoHideMs > 0) {
       state.toastTimer = setTimeout(() => {
         el.className = "cn-toast";
+        if (starBtn) starBtn.classList.remove("show");
         state.toastTimer = null;
       }, autoHideMs);
     }
@@ -902,7 +954,7 @@
     if (state.waitingCheckToast && msg.status !== "reconnecting") {
       state.waitingCheckToast = false;
       const ok = (msg.status === "online");
-      showToast(msg.lastAction || (ok ? "直连外网校验正常" : "当前出口无法上网"), ok ? "ok" : "err", 3500);
+      showToast(msg.lastAction || (ok ? "直连外网校验正常" : "当前出口无法上网"), ok ? "ok" : "err", ok ? 6000 : 3500, ok);
     }
 
     const cfg = msg.config;
@@ -944,7 +996,7 @@
         document.getElementById("inpPass").placeholder = "已加密（留空不变）";
         document.getElementById("pwdHint").textContent = "已加密 · 留空不变";
       }
-      showToast(msg.message || (msg.ok ? "已保存" : "保存失败"), msg.ok ? "ok" : "err", 4000);
+      showToast(msg.message || (msg.ok ? "已保存" : "保存失败"), msg.ok ? "ok" : "err", msg.ok ? 6500 : 4000, !!msg.ok);
     } else if (msg.type === "probeResult") {
       const btn = document.getElementById("btnProbe");
       btn.disabled = false;
@@ -1061,6 +1113,14 @@
 
   document.getElementById("btnOpenDir").addEventListener("click", () => {
     postToNative({ type: "openDataDir" });
+  });
+
+  document.getElementById("btnFooterStar").addEventListener("click", () => {
+    postToNative({ type: "openGithub" });
+  });
+
+  document.getElementById("btnToastStar").addEventListener("click", () => {
+    postToNative({ type: "openGithub" });
   });
 
   // 通知 C++ 宿主界面已就绪，拉取实时状态

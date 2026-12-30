@@ -451,7 +451,7 @@ HttpResult InvokeDirectHttp(const std::string& url,
     ParsedUrl pu = ParseUrl(url);
     if (!pu.valid) { res.error = "Invalid URL"; return res; }
 
-    HINTERNET hSession = WinHttpOpen(L"BistuLink/1.0.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"BistuLink/1.0.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) { res.error = "WinHttpOpen failed"; return res; }
     WinHttpSetTimeouts(hSession, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
@@ -1480,7 +1480,7 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login) {
 ActionResult ExportMaskedDiagnosis(const Config& cfg, const RuntimeSnapshot& snap, std::string& out_report_path) {
     ActionResult ar;
     std::ostringstream oss;
-    oss << "=== BistuLink 脱敏诊断报告 (v1.0.1) ===\r\n"
+    oss << "=== BistuLink 脱敏诊断报告 (v1.0.2) ===\r\n"
         << "Preset: " << cfg.preset << "\r\n"
         << "Account(Masked): " << MaskUsername(cfg.username) << " | Service: " << cfg.service
         << " | Suffix: " << cfg.suffix << " | PasswordLen: " << cfg.password.size() << "\r\n"

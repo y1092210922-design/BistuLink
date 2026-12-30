@@ -27,11 +27,14 @@ using namespace bistulink;
 
 constexpr wchar_t kHiddenClass[]   = L"BistuLinkTrayHiddenClass";
 constexpr wchar_t kSettingsClass[] = L"BistuLinkSettingsWindowClass";
+constexpr wchar_t kGithubUrl[]     = L"https://github.com/y1092210922-design/BistuLink";
 
 constexpr UINT WM_APP_TRAY          = WM_APP + 1;
 constexpr UINT WM_APP_STATE_PUSH    = WM_APP + 2;
 constexpr UINT WM_APP_SHOW_SETTINGS = WM_APP + 3;
 constexpr UINT WM_APP_POST_JSON     = WM_APP + 4;
+
+UINT g_wm_taskbar_created = 0;
 
 constexpr UINT IDM_STATUS_INFO  = 2001;
 constexpr UINT IDM_OPEN_UI      = 2002;
@@ -40,6 +43,7 @@ constexpr UINT IDM_FORCE_LOGIN  = 2004;
 constexpr UINT IDM_AUTO_START   = 2005;
 constexpr UINT IDM_EXPORT_DIAG  = 2006;
 constexpr UINT IDM_OPEN_DIR     = 2007;
+constexpr UINT IDM_HIDE_TRAY    = 2009;
 constexpr UINT IDM_EXIT         = 2008;
 
 HINSTANCE g_hInst = nullptr;
@@ -47,6 +51,7 @@ HWND g_hHiddenWnd = nullptr;
 HWND g_hSettingsWnd = nullptr;
 NOTIFYICONDATAW g_nid{};
 bool g_tray_added = false;
+bool g_tray_hidden = false;
 
 HICON g_icon_online = nullptr;
 HICON g_icon_warn = nullptr;
@@ -152,8 +157,34 @@ void PostJsonToUiThread(const std::string& json) {
     }
 }
 
+bool EnsureTrayIconAdded() {
+    if (g_tray_hidden) return false;
+    if (g_tray_added) return true;
+    if (!g_hHiddenWnd || !IsWindow(g_hHiddenWnd)) return false;
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = g_hHiddenWnd;
+    g_nid.uID = 1;
+    g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_nid.uCallbackMessage = WM_APP_TRAY;
+    if (!g_nid.hIcon) g_nid.hIcon = g_icon_warn;
+    if (g_nid.szTip[0] == L'\0') {
+        wcsncpy_s(g_nid.szTip, L"BistuLink · 正在检测网络…", _TRUNCATE);
+    }
+    g_tray_added = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
+    return g_tray_added;
+}
+
+void HideTrayIconToBackground() {
+    g_tray_hidden = true;
+    if (g_tray_added) {
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        g_tray_added = false;
+    }
+    WriteLog("用户已隐藏任务栏托盘图标（后台守护继续运行，再次双击 BistuLink.exe 可唤回）。");
+}
+
 void UpdateTrayIconAndTip(const RuntimeSnapshot& snap) {
-    if (!g_tray_added) return;
+    if (!EnsureTrayIconAdded()) return;
     HICON ic = g_icon_offline;
     if (snap.state == ConnState::Online) ic = g_icon_online;
     else if (snap.state == ConnState::Reconnecting) ic = g_icon_warn;
@@ -168,7 +199,10 @@ void UpdateTrayIconAndTip(const RuntimeSnapshot& snap) {
     g_nid.uFlags = NIF_ICON | NIF_TIP;
     g_nid.hIcon = ic;
     wcsncpy_s(g_nid.szTip, wtip.c_str(), _TRUNCATE);
-    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    if (!Shell_NotifyIconW(NIM_MODIFY, &g_nid)) {
+        g_tray_added = false;
+        EnsureTrayIconAdded();
+    }
 }
 
 void PushStateToWebView() {
@@ -200,6 +234,11 @@ void HandleUiMessage(const std::string& json_utf8) {
 
     if (type == "openDataDir") {
         ShellExecuteW(nullptr, L"open", GetDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+
+    if (type == "openGithub") {
+        ShellExecuteW(nullptr, L"open", kGithubUrl, nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
 
@@ -377,6 +416,7 @@ void ShowTrayContextMenu() {
     AppendMenuW(menu, MF_STRING, IDM_EXPORT_DIAG, L"导出脱敏诊断（复制剪贴板）");
     AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, L"打开配置与日志目录");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_HIDE_TRAY, L"隐藏托盘图标（双击程序可唤回）");
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出 BistuLink");
 
     POINT pt{};
@@ -419,6 +459,9 @@ void ShowTrayContextMenu() {
         case IDM_OPEN_DIR:
             ShellExecuteW(nullptr, L"open", GetDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
+        case IDM_HIDE_TRAY:
+            HideTrayIconToBackground();
+            break;
         case IDM_EXIT:
             CloseSettingsWindowAndReleaseWebView();
             PostQuitMessage(0);
@@ -457,6 +500,13 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_wm_taskbar_created != 0 && msg == g_wm_taskbar_created) {
+        // Explorer 重启或开机任务栏晚就绪时自动重建托盘图标
+        g_tray_added = false;
+        EnsureTrayIconAdded();
+        UpdateTrayIconAndTip(GetCurrentSnapshot());
+        return 0;
+    }
     switch (msg) {
         case WM_APP_TRAY:
             if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
@@ -466,6 +516,11 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_APP_SHOW_SETTINGS:
+            if (g_tray_hidden) {
+                g_tray_hidden = false;
+                EnsureTrayIconAdded();
+                UpdateTrayIconAndTip(GetCurrentSnapshot());
+            }
             OpenOrFocusSettingsWindow();
             return 0;
         case WM_APP_STATE_PUSH: {
@@ -551,7 +606,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc_set.lpszClassName = kSettingsClass;
     RegisterClassExW(&wc_set);
 
-    g_hHiddenWnd = CreateWindowExW(0, kHiddenClass, L"BistuLinkTray", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
+    g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+
+    // 使用不可见顶层窗口（而非 HWND_MESSAGE），确保能收到 TaskbarCreated 广播重建托盘图标
+    g_hHiddenWnd = CreateWindowExW(0, kHiddenClass, L"BistuLinkTray", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
 
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_hHiddenWnd;
@@ -560,14 +618,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_nid.uCallbackMessage = WM_APP_TRAY;
     g_nid.hIcon = g_icon_warn;
     wcsncpy_s(g_nid.szTip, L"BistuLink · 正在检测网络…", _TRUNCATE);
-    g_tray_added = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
+    EnsureTrayIconAdded();
 
     {
         std::lock_guard<std::mutex> lk(g_cfg_mutex);
         LoadConfig(g_cfg);
     }
 
-    WriteLog("BistuLink v1.0.1 启动（纯原生托盘 + HTTPS 强校验 + Geist 界面）。");
+    WriteLog("BistuLink v1.0.2 启动（纯原生托盘 + 自动重建 + HTTPS 强校验 + Geist 界面）。");
 
     StartDaemon(g_cfg, [](const RuntimeSnapshot&) {
         if (g_hHiddenWnd && IsWindow(g_hHiddenWnd)) {
