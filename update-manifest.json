@@ -1,0 +1,10 @@
+{
+  "version": "1.2.0",
+  "release_url": "https://github.com/y1092210922-design/BistuLink/releases/tag/v1.2.0",
+  "download_url": "https://github.com/y1092210922-design/BistuLink/releases/download/v1.2.0/BistuLink.exe",
+  "mirror_url": "",
+  "sha256": "8b54515a635af84f32dbe3ea39c00894b83cc719654fa97e2c1e41c08c9e8623",
+  "size": 662016,
+  "notes": "修复 v1.1.1 设置窗白屏；新增极简 ECDSA 公钥验签无黑框自动更新",
+  "signature": "74684e5b6ea8186b142c592836ab14771747e60e540c436ac2650c85aa2b2e8a70d52db890c0115f0dfa7c748df837b280ddd9dd9efeb385795e0eea705b575c"
+}

@@ -13,8 +13,8 @@
 #include <utility>
 #include <vector>
 
-#define BISTULINK_VERSION_STR "1.1.1"
-#define BISTULINK_VERSION_WSTR L"1.1.1"
+#define BISTULINK_VERSION_STR "1.2.0"
+#define BISTULINK_VERSION_WSTR L"1.2.0"
 
 namespace bistulink {
 
@@ -220,5 +220,59 @@ RuntimeSnapshot GetCurrentSnapshot();
 
 // Build JSON payload for WebView2 UI
 std::string BuildUiStateJson(const Config& cfg, const RuntimeSnapshot& snap, bool dark_mode);
+
+// Signed In-Place Updater (updater.cpp, Windows CNG ECDSA P-256 + SHA-256)
+struct UpdateManifest {
+    bool valid = false;
+    std::string version;
+    std::string release_url;
+    std::string download_url;
+    std::string mirror_url;
+    std::string sha256;
+    uint64_t size = 0;
+    std::string notes;
+    std::string signature_hex;
+};
+
+struct UpdateCheckResult {
+    bool ok = false;
+    bool has_update = false;
+    bool ignored = false;
+    std::string current_version = BISTULINK_VERSION_STR;
+    UpdateManifest manifest;
+    std::string message;
+};
+
+struct UpdateApplyResult {
+    bool ok = false;
+    bool need_manual_download = false;
+    std::string release_url;
+    std::string message;
+};
+
+int CompareSemVer(const std::string& a, const std::string& b);
+bool IsSafeHttpsUrl(const std::string& url);
+std::string BuildCanonicalUpdatePayload(const std::string& version, const std::string& sha256_lower, uint64_t size);
+bool ComputeSha256Hex(const uint8_t* data, size_t len, std::string& out_hex);
+bool ComputeFileSha256Hex(const std::wstring& path, std::string& out_hex, uint64_t* out_size = nullptr);
+bool VerifyUpdateSignatureHex(const std::string& payload, const std::string& sig_hex,
+                              const std::string& pub_xy_hex = "");
+bool ParseUpdateManifestJson(const std::string& json_text, UpdateManifest& out_manifest, std::string* out_err = nullptr);
+bool VerifyUpdateManifest(const UpdateManifest& m, std::string* out_err = nullptr,
+                          const std::string& pub_xy_hex = "");
+bool VerifyPeX64Header(const std::wstring& exe_path);
+void CleanupOldExeIfPresent(bool wait_briefly = false);
+std::string GetIgnoredUpdateVersion();
+bool SetIgnoredUpdateVersion(const std::string& version);
+bool ShouldAutoCheckUpdateNow();
+void MarkUpdateCheckedNow();
+UpdateCheckResult CheckForUpdate(bool manual = false);
+using UpdateProgressCallback = std::function<void(int percent, const std::string& stage_text)>;
+UpdateApplyResult DownloadVerifyAndPrepareUpdate(const UpdateManifest& m,
+                                                 std::wstring& out_staged_path,
+                                                 UpdateProgressCallback on_progress = nullptr);
+bool SwapAndLaunchUpdatedExe(const std::wstring& staged_new_path,
+                             const std::wstring& target_exe_path,
+                             std::string& out_err);
 
 } // namespace bistulink

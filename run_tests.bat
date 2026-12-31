@@ -28,7 +28,7 @@ if not exist "%OBJDIR%" mkdir "%OBJDIR%"
 echo [TEST] Compiling BistuLink unit and integration test suite...
 cl /nologo /O2 /MT /std:c++17 /DUNICODE /D_UNICODE /utf-8 /EHsc /GS /W4 ^
   /Fo"%OBJDIR%\\" ^
-  "%ROOT%src\common.cpp" "%ROOT%src\net_engine.cpp" "%ROOT%src\portal_drcom.cpp" "%ROOT%src\daemon.cpp" ^
+  "%ROOT%src\common.cpp" "%ROOT%src\net_engine.cpp" "%ROOT%src\portal_drcom.cpp" "%ROOT%src\daemon.cpp" "%ROOT%src\updater.cpp" ^
   "%ROOT%tests\test_core.cpp" ^
   /Fe"%OBJDIR%\test_core.exe" ^
   /link /SUBSYSTEM:CONSOLE

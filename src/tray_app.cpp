@@ -36,6 +36,7 @@ constexpr UINT WM_APP_TRAY          = WM_APP + 1;
 constexpr UINT WM_APP_STATE_PUSH    = WM_APP + 2;
 constexpr UINT WM_APP_SHOW_SETTINGS = WM_APP + 3;
 constexpr UINT WM_APP_POST_JSON     = WM_APP + 4;
+constexpr UINT WM_APP_FINISH_UPDATE = WM_APP + 5;
 
 UINT g_wm_taskbar_created = 0;
 
@@ -53,6 +54,7 @@ constexpr UINT IDM_LOGOUT       = 2010;
 HINSTANCE g_hInst = nullptr;
 HWND g_hHiddenWnd = nullptr;
 HWND g_hSettingsWnd = nullptr;
+HANDLE g_hMutex = nullptr;
 NOTIFYICONDATAW g_nid{};
 bool g_tray_added = false;
 bool g_tray_hidden = false;
@@ -67,6 +69,11 @@ std::unique_ptr<WebViewHost> g_webview;
 Config g_cfg;
 std::mutex g_cfg_mutex;
 std::atomic<uint64_t> g_probe_seq{0};
+
+std::mutex g_update_mutex;
+UpdateCheckResult g_latest_update;
+std::atomic<bool> g_update_busy{false};
+std::atomic<bool> g_auto_update_triggered{false};
 
 // ---------------------------------------------------------------------
 // Crash MiniDump Fallback (Dynamic dbghelp.dll, zero extra runtime deps)
@@ -294,6 +301,33 @@ void ShowTrayBalloon(const wchar_t* title, const wchar_t* body, DWORD info_flags
     }
 }
 
+std::string BuildUpdateStateJson(const UpdateCheckResult& r, bool manual) {
+    bool show_banner = r.ok && r.has_update && (manual || !r.ignored);
+    std::string out = "{\"type\":\"updateState\",\"manual\":";
+    out += (manual ? "true" : "false");
+    out += ",\"ok\":";
+    out += (r.ok ? "true" : "false");
+    out += ",\"hasUpdate\":";
+    out += (show_banner ? "true" : "false");
+    out += ",\"version\":\"" + JsonEscape(r.manifest.version) + "\"";
+    out += ",\"notes\":\"" + JsonEscape(r.manifest.notes) + "\"";
+    out += ",\"releaseUrl\":\"" + JsonEscape(r.manifest.release_url) + "\"";
+    out += ",\"message\":\"" + JsonEscape(r.message) + "\"}";
+    return out;
+}
+
+void PushUpdateStateToWebView() {
+    if (!g_webview || !g_webview->IsReady()) return;
+    UpdateCheckResult copy;
+    {
+        std::lock_guard<std::mutex> lk(g_update_mutex);
+        copy = g_latest_update;
+    }
+    if (copy.ok && copy.has_update && !copy.ignored) {
+        g_webview->PostJson(BuildUpdateStateJson(copy, false));
+    }
+}
+
 void PushStateToWebView() {
     if (!g_webview || !g_webview->IsReady()) return;
     Config cfg_copy;
@@ -303,6 +337,25 @@ void PushStateToWebView() {
     }
     RuntimeSnapshot snap = GetCurrentSnapshot();
     g_webview->PostJson(BuildUiStateJson(cfg_copy, snap, g_dark_mode));
+    PushUpdateStateToWebView();
+}
+
+void StartSilentUpdateCheckIfDue() {
+    if (g_auto_update_triggered.exchange(true)) return;
+    if (!ShouldAutoCheckUpdateNow()) return;
+    if (g_update_busy.exchange(true)) return;
+    EnqueueUiWorkerTask([]() {
+        UpdateCheckResult r = CheckForUpdate(false);
+        if (r.ok && r.has_update && !r.ignored) {
+            {
+                std::lock_guard<std::mutex> lk(g_update_mutex);
+                g_latest_update = r;
+            }
+            WriteLog("后台检测到新版本 v" + r.manifest.version + "（已静默暂存，打开主窗口后显示更新条）。");
+            PostJsonToUiThread(BuildUpdateStateJson(r, false));
+        }
+        g_update_busy.store(false);
+    });
 }
 
 void TriggerManualLogout(bool from_ui) {
@@ -408,6 +461,82 @@ void HandleUiMessage(const std::string& json_utf8) {
 
     if (type == "openGithub") {
         ShellExecuteW(nullptr, L"open", kGithubUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+
+    if (type == "checkUpdate") {
+        if (g_update_busy.exchange(true)) {
+            PostJsonToUiThread("{\"type\":\"updateState\",\"manual\":true,\"ok\":false,\"hasUpdate\":false,\"message\":\"正在检查或下载更新，请稍候…\"}");
+            return;
+        }
+        EnqueueUiWorkerTask([]() {
+            UpdateCheckResult r = CheckForUpdate(true);
+            if (r.ok && r.has_update) {
+                std::lock_guard<std::mutex> lk(g_update_mutex);
+                g_latest_update = r;
+                g_latest_update.ignored = false;
+            }
+            PostJsonToUiThread(BuildUpdateStateJson(r, true));
+            g_update_busy.store(false);
+        });
+        return;
+    }
+
+    if (type == "ignoreUpdate") {
+        std::string ver = GetJsonVal(kv, "version", "");
+        if (!ver.empty()) {
+            SetIgnoredUpdateVersion(ver);
+            std::lock_guard<std::mutex> lk(g_update_mutex);
+            if (g_latest_update.manifest.version == ver) g_latest_update.ignored = true;
+        }
+        PostJsonToUiThread("{\"type\":\"updateState\",\"manual\":false,\"ok\":true,\"hasUpdate\":false,\"message\":\"\"}");
+        return;
+    }
+
+    if (type == "openUpdateUrl") {
+        std::string url = GetJsonVal(kv, "url", "");
+        if (IsSafeHttpsUrl(url)) {
+            ShellExecuteW(nullptr, L"open", Utf8ToWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else {
+            ShellExecuteW(nullptr, L"open", (std::wstring(kGithubUrl) + L"/releases").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        return;
+    }
+
+    if (type == "applyUpdate") {
+        UpdateManifest m;
+        {
+            std::lock_guard<std::mutex> lk(g_update_mutex);
+            m = g_latest_update.manifest;
+        }
+        if (!m.valid) {
+            PostJsonToUiThread("{\"type\":\"updateResult\",\"ok\":false,\"needManual\":false,\"message\":\"请先检查更新。\"}");
+            return;
+        }
+        if (g_update_busy.exchange(true)) return;
+        EnqueueUiWorkerTask([m]() {
+            std::wstring staged_path;
+            UpdateApplyResult ar = DownloadVerifyAndPrepareUpdate(m, staged_path, [](int pct, const std::string& stage) {
+                std::string pmsg = "{\"type\":\"updateProgress\",\"percent\":" + std::to_string(pct) +
+                                   ",\"stage\":\"" + JsonEscape(stage) + "\"}";
+                PostJsonToUiThread(pmsg);
+            });
+            if (!ar.ok) {
+                g_update_busy.store(false);
+                std::string resp = std::string("{\"type\":\"updateResult\",\"ok\":false,\"needManual\":") +
+                                   (ar.need_manual_download ? "true" : "false") +
+                                   ",\"releaseUrl\":\"" + JsonEscape(ar.release_url) + "\"" +
+                                   ",\"message\":\"" + JsonEscape(ar.message) + "\"}";
+                PostJsonToUiThread(resp);
+                return;
+            }
+            PostJsonToUiThread("{\"type\":\"updateProgress\",\"percent\":100,\"stage\":\"校验通过，正在重启…\"}");
+            auto* heap_path = new std::wstring(staged_path);
+            if (!PostMessageW(g_hHiddenWnd, WM_APP_FINISH_UPDATE, 0, reinterpret_cast<LPARAM>(heap_path))) {
+                delete heap_path;
+                g_update_busy.store(false);
+            }
+        });
         return;
     }
 
@@ -777,6 +906,41 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RuntimeSnapshot snap = GetCurrentSnapshot();
             UpdateTrayIconAndTip(snap);
             PushStateToWebView();
+            if (snap.state == ConnState::Online) {
+                StartSilentUpdateCheckIfDue();
+            }
+            return 0;
+        }
+        case WM_APP_FINISH_UPDATE: {
+            auto* staged = reinterpret_cast<std::wstring*>(lp);
+            if (!staged) return 0;
+            std::wstring staged_path = *staged;
+            delete staged;
+
+            StopDaemon();
+            CloseSettingsWindowAndReleaseWebView();
+            if (g_hMutex) {
+                ReleaseMutex(g_hMutex);
+                CloseHandle(g_hMutex);
+                g_hMutex = nullptr;
+            }
+
+            std::string swap_err;
+            if (SwapAndLaunchUpdatedExe(staged_path, GetExePath(), swap_err)) {
+                PostQuitMessage(0);
+            } else {
+                DeleteFileW(staged_path.c_str());
+                g_hMutex = CreateMutexW(nullptr, TRUE, L"Local\\BistuLinkSingleInstanceMutex");
+                g_update_busy.store(false);
+                StartDaemon(g_cfg, [](const RuntimeSnapshot&) {
+                    if (g_hHiddenWnd && IsWindow(g_hHiddenWnd)) {
+                        PostMessageW(g_hHiddenWnd, WM_APP_STATE_PUSH, 0, 0);
+                    }
+                });
+                MessageBoxW(nullptr, Utf8ToWide("原地替换失败：" + swap_err).c_str(),
+                            L"BistuLink · 更新失败", MB_ICONWARNING | MB_OK);
+                OpenOrFocusSettingsWindow();
+            }
             return 0;
         }
         case WM_APP_POST_JSON: {
@@ -811,17 +975,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     SetUnhandledExceptionFilter(OnUnhandledCrash);
 
     bool start_minimized = false;
+    bool cleanup_old = false;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
         if (a == L"--minimized" || a == L"--tray" || a == L"-minimized") start_minimized = true;
+        if (a == L"--cleanup-old") cleanup_old = true;
     }
     if (argv) LocalFree(argv);
 
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\BistuLinkSingleInstanceMutex");
-    if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(hMutex);
+    CleanupOldExeIfPresent(cleanup_old);
+
+    g_hMutex = CreateMutexW(nullptr, TRUE, L"Local\\BistuLinkSingleInstanceMutex");
+    if (g_hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(g_hMutex);
+        g_hMutex = nullptr;
         if (!start_minimized) {
             HWND existing = FindWindowW(kHiddenClass, nullptr);
             if (existing) PostMessageW(existing, WM_APP_SHOW_SETTINGS, 0, 0);
@@ -905,9 +1074,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (g_icon_online) DestroyIcon(g_icon_online);
     if (g_icon_warn) DestroyIcon(g_icon_warn);
     if (g_icon_offline) DestroyIcon(g_icon_offline);
-    if (hMutex) {
-        ReleaseMutex(hMutex);
-        CloseHandle(hMutex);
+    if (g_hMutex) {
+        ReleaseMutex(g_hMutex);
+        CloseHandle(g_hMutex);
+        g_hMutex = nullptr;
     }
     WSACleanup();
     CoUninitialize();

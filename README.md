@@ -1,19 +1,19 @@
 # BistuLink（信科连）
 
 <p align="center">
-  <strong>极简、零打扰的 Windows 校园网自动认证守护工具（v1.1.1）</strong><br/>
+  <strong>极简、零打扰的 Windows 校园网自动认证守护工具（v1.2.0）</strong><br/>
   面向 <b>北京信息科技大学（BISTU）</b> 全体同学，并兼容同类 <b>Dr.COM ePortal 4.0 / 经典 POST</b> 高校校园网
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/Version-v1.1.1-171717?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/Version-v1.2.0-171717?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-171717?style=flat-square" />
-  <img alt="RAM" src="https://img.shields.io/badge/Idle%20RAM-~2.9%20MB-0E6F3D?style=flat-square" />
+  <img alt="RAM" src="https://img.shields.io/badge/Idle%20RAM-~3.9%20MB-0E6F3D?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" />
 </p>
 
 <p align="center">
-  <a href="https://github.com/y1092210922-design/BistuLink/releases/latest"><b>立即下载绿色单文件版 BistuLink.exe (v1.1.1)</b></a>
+  <a href="https://github.com/y1092210922-design/BistuLink/releases/latest"><b>立即下载绿色单文件版 BistuLink.exe (v1.2.0)</b></a>
 </p>
 
 <p align="center">
@@ -28,8 +28,11 @@
 
 **BistuLink** 采用纯原生 Win32 C++17 模块化核心 + 按需加载的 Geist Monochrome 黑白几何界面（零渐变，支持 Win11 浅/深色自动跟随）：
 
-- **单文件绿色版（591.5 KB，零外部运行库依赖）**：只有一个 `BistuLink.exe`，开启 `/W4` 零警告、`/guard:cf`（Control Flow Guard）、`/GS`、`/DYNAMICBASE`、`/HIGHENTROPYVA`、`/NXCOMPAT`、`/CETCOMPAT` 编译加固与嵌入式 Application Manifest，内置 `MiniDump` 崩溃转储。
-- **极致低内存（后台 ~2.9 MB）**：平时仅由原生 C++ 托盘守护（实测私有内存 **2.91 MB**、WebView2 子进程 **0 个**）；仅在打开设置窗口时按需拉起系统自带 WebView2（锁定仅允许 `about:blank` 导航与消息来源、禁用宿主对象），**关窗即销毁释放全部网页内核进程**。
+- **单文件绿色版（646.5 KB，零外部运行库依赖）**：只有一个 `BistuLink.exe`，开启 `/W4` 零警告、`/guard:cf`（Control Flow Guard）、`/GS`、`/DYNAMICBASE`、`/HIGHENTROPYVA`、`/NXCOMPAT`、`/CETCOMPAT` 编译加固与嵌入式 Application Manifest，内置 `MiniDump` 崩溃转储。
+- **极致低内存（后台 ~3–4 MB）**：平时仅由原生 C++ 托盘守护（WebView2 子进程 **0 个**）；仅在打开设置窗口时按需拉起系统自带 WebView2（一次性初始化导航锁 + 禁用外部拖放与宿主对象），**关窗即销毁释放全部网页内核进程**。
+- **极简公钥验签原地更新（零托盘气泡、无黑框替换）**：
+  - 联网时每 24 小时最多后台静默查 1 次（多源 HTTPS 回退，支持系统代理），也支持窗口底栏手动点击 **「检查更新」**；
+  - 发现新版本仅在主窗口顶部展示单行提示条（零系统气泡打扰），用户点击 **「立即更新」** 后经 Windows 原生 CNG（`bcrypt.dll`）完成 **ECDSA P-256 公钥验签 + SHA-256 哈希 + PE x64 头校验 + 版本防降级**，再通过 Windows 原生运行中 EXE 重命名无黑框原地热替换并重启（只读目录自动降级为打开下载页）。
 - **全链路物理口直通，穿透系统代理与 TUN / Fake-IP**：
   - 通过 `GetAdaptersAddresses` 读取物理网卡真实 DHCP DNS，基于 `IP_UNICAST_IF(htonl(ifIndex))` + `bind(localIP)` 直发 RFC 1035 UDP DNS A 查询，突破 Clash / Mihomo / FlClash **TUN + Fake-IP (`198.18.x.x`)** 路由黑洞；
   - 纯 HTTP NCSI 22 字节探针（`msftconnecttest.com/connecttest.txt`）与 Dr.COM 认证请求走原生加固 Winsock2 HTTP/1.1（Total Deadline 超时管控 + 零拷贝增量 Chunked 解析 + 物理口失败绝不回退未绑定 WinHTTP）；
@@ -85,12 +88,13 @@ src/
 ├── net_engine.cpp     # 物理网卡选路、物理口 UDP DNS、加固 HTTP/1.1、Schannel TLS、域名缓存
 ├── portal_drcom.cpp   # NCSI 302 信任边界、Dr.COM 指纹、认证与手动注销引擎
 ├── daemon.cpp         # 配置迁移与原子写入、内核事件守护、熔断退避、受控串行任务队列
-├── webview_host.cpp   # WebView2 托管（shared_ptr/weak_ptr 防 UAF，关窗彻底销毁）
+├── updater.cpp        # Windows CNG ECDSA P-256 + SHA-256 验签更新与无黑框原地热替换
+├── webview_host.cpp   # WebView2 托管（weak_ptr 防 UAF，一次性初始化导航锁，关窗彻底销毁）
 ├── tray_app.cpp       # Win32 托盘宿主、深浅色跟随、多屏 DPI、休眠唤醒、MiniDump
 ├── bistulink.manifest # asInvoker / Win10-11 supportedOS / PerMonitorV2 / UTF-8
 └── bistulink.rc       # 内嵌图标、UI 资源与版本信息
 tests/
-└── test_core.cpp      # 67 项离线单测 + Loopback Mock 集成测试（--live-probe 共 69 项）
+└── test_core.cpp      # 87 项离线单测 + Loopback Mock 集成测试（--live-probe 共 89 项）
 ```
 
 前置要求：Windows 10/11 x64、Visual Studio Build Tools（勾选 **使用 C++ 的桌面开发**）、Python 3（用于拉取并校验微软官方 WebView2 静态 SDK）。
@@ -99,9 +103,9 @@ tests/
 # 1. 拉取并校验微软官方锁定版本的 WebView2 静态 C++ SDK 到 vendor/webview2/
 python scripts/fetch_webview2_sdk.py
 
-# 2. 编译（/W4 零警告）并运行 67 项离线单元测试 + Loopback Mock 集成测试
+# 2. 编译（/W4 零警告）并运行 87 项离线单元测试 + Loopback Mock 集成测试
 .\run_tests.bat
-# 如需在校园网真机环境附加只读物理口 UDP DNS + Schannel TLS 实测（共 69 项，绝不断网）：
+# 如需在校园网真机环境附加只读物理口 UDP DNS + Schannel TLS 实测（共 89 项，绝不断网）：
 .\run_tests.bat --live-probe
 
 # 3. 一键编译加固单文件 dist\BistuLink.exe

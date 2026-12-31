@@ -2,6 +2,19 @@
 
 All notable changes to **BistuLink (信科连)** are documented in this file.
 
+## [1.2.0] - 2026-12-31
+
+### Fixed
+- **WebView2 blank settings window regression (from v1.1.1)**: Newer WebView2 runtimes emit `data:text/html;...` in `NavigationStarting` for `NavigateToString()`, which was cancelled by the `about:blank`-only check in `v1.1.1`. Replaced with a one-shot non-user-initiated initial load lock (permanently locked on `NavigationCompleted`), `ICoreWebView2Controller4::put_AllowExternalDrop(FALSE)`, and `about:blank` / `data:text/html` source validation.
+
+### Added
+- **Minimal signed in-place updater (`src/updater.cpp`, `scripts/sign_update_manifest.py`)**:
+  - Zero tray balloons; silent background check at most once every 24h when online (multi-source HTTPS with system proxy support), plus a subtle footer **「检查更新」** trigger.
+  - When a newer version is available, displays a single compact monochrome banner inside the main window (`发现新版本` + 1-line note + **「立即更新」** + `×` ignore).
+  - Uses native Windows CNG (`bcrypt.dll`) for **ECDSA P-256 signature verification + SHA-256 integrity + PE x64 header check + SemVer anti-downgrade + HTTPS-only URL guard**.
+  - Performs zero-script, zero-console Windows rename-in-place replacement (`BistuLink.exe` → `.old`, `.new` → `BistuLink.exe`, launch with `--cleanup-old`) with automatic rollback on failure and graceful fallback to browser download on read-only directories.
+- **20 new offline updater unit tests** (`tests/test_core.cpp`, total **87 offline / 89 live**).
+
 ## [1.1.1] - 2026-12-31
 
 ### Security

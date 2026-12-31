@@ -8,8 +8,8 @@ IDR_UI_HTML  RCDATA "..\\ui\\index.html"
 1            RT_MANIFEST "bistulink.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,1,1,0
- PRODUCTVERSION 1,1,1,0
+ FILEVERSION 1,2,0,0
+ PRODUCTVERSION 1,2,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -22,11 +22,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "BistuLink Open Source"
             VALUE "FileDescription",  "BistuLink (信科连) - BISTU & Dr.COM 校园网极简守护"
-            VALUE "FileVersion",      "1.1.1.0"
+            VALUE "FileVersion",      "1.2.0.0"
             VALUE "InternalName",     "BistuLink"
             VALUE "OriginalFilename", "BistuLink.exe"
             VALUE "ProductName",      "BistuLink (信科连)"
-            VALUE "ProductVersion",   "1.1.1.0"
+            VALUE "ProductVersion",   "1.2.0.0"
         END
     END
     BLOCK "VarFileInfo"

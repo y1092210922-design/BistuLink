@@ -44,12 +44,12 @@ echo [1/2] Compiling resource (embedding ui\index.html + bistulink.manifest)...
 rc /nologo /c 65001 /fo "%OBJDIR%\bistulink.res" "%ROOT%src\bistulink.rc"
 if errorlevel 1 exit /b 1
 
-echo [2/2] Compiling hardened single-file BistuLink.exe (v1.1.1)...
+echo [2/2] Compiling hardened single-file BistuLink.exe (v1.2.0)...
 cl /nologo /O2 /Os /MT /std:c++17 /DUNICODE /D_UNICODE /utf-8 /EHsc /GL /GS /guard:cf /DNDEBUG /W4 ^
   /I "%ROOT%vendor\webview2\include" ^
   /Fo"%OBJDIR%\\" ^
   "%ROOT%src\common.cpp" "%ROOT%src\net_engine.cpp" "%ROOT%src\portal_drcom.cpp" "%ROOT%src\daemon.cpp" ^
-  "%ROOT%src\webview_host.cpp" "%ROOT%src\tray_app.cpp" ^
+  "%ROOT%src\updater.cpp" "%ROOT%src\webview_host.cpp" "%ROOT%src\tray_app.cpp" ^
   "%OBJDIR%\bistulink.res" ^
   /Fe"%DISTDIR%\BistuLink.exe" ^
   /link /SUBSYSTEM:WINDOWS /LTCG /OPT:REF /OPT:ICF /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /GUARD:CF /CETCOMPAT /MANIFEST:NO ^

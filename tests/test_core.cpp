@@ -1,6 +1,8 @@
 #include "../src/core.h"
 #include "../src/internal.h"
 
+#include <bcrypt.h>
+
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -480,6 +482,133 @@ void TestLoopbackIntegrationFlows(const std::wstring& test_dir) {
     detail::SetLoopbackTestMode(false);
 }
 
+bool GenerateTestEcdsaKeyAndSign(const std::string& payload, std::string& out_pub_xy_hex, std::string& out_sig_hex) {
+    out_pub_xy_hex.clear();
+    out_sig_hex.clear();
+    auto to_hex = [](const uint8_t* p, size_t n) {
+        static const char kH[] = "0123456789abcdef";
+        std::string r;
+        r.reserve(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            r.push_back(kH[(p[i] >> 4) & 0xF]);
+            r.push_back(kH[p[i] & 0xF]);
+        }
+        return r;
+    };
+
+    std::string sha_hex;
+    if (!ComputeSha256Hex(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), sha_hex)) return false;
+    uint8_t digest[32]{};
+    for (size_t i = 0; i < 32; ++i) {
+        unsigned int b = 0;
+        sscanf_s(sha_hex.c_str() + i * 2, "%2x", &b);
+        digest[i] = static_cast<uint8_t>(b);
+    }
+
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) == 0) {
+        if (BCryptGenerateKeyPair(hAlg, &hKey, 256, 0) == 0 && BCryptFinalizeKeyPair(hKey, 0) == 0) {
+            ULONG cb_pub = 0;
+            if (BCryptExportKey(hKey, nullptr, BCRYPT_ECCPUBLIC_BLOB, nullptr, 0, &cb_pub, 0) == 0 && cb_pub == 72) {
+                std::vector<uint8_t> pub_blob(cb_pub);
+                if (BCryptExportKey(hKey, nullptr, BCRYPT_ECCPUBLIC_BLOB, pub_blob.data(), cb_pub, &cb_pub, 0) == 0) {
+                    out_pub_xy_hex = to_hex(pub_blob.data() + 8, 64);
+                    ULONG cb_sig = 0;
+                    if (BCryptSignHash(hKey, nullptr, digest, 32, nullptr, 0, &cb_sig, 0) == 0 && cb_sig == 64) {
+                        std::vector<uint8_t> sig(cb_sig);
+                        if (BCryptSignHash(hKey, nullptr, digest, 32, sig.data(), cb_sig, &cb_sig, 0) == 0) {
+                            out_sig_hex = to_hex(sig.data(), cb_sig);
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            BCryptDestroyKey(hKey);
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    return ok;
+}
+
+void TestUpdaterCryptoAndManifest(const std::wstring& test_dir) {
+    detail::SetCorePathsForTest(test_dir);
+
+    Check(CompareSemVer("1.1.1", "1.2.0") < 0, "SemVer: 1.1.1 < 1.2.0");
+    Check(CompareSemVer("1.2.0", "1.10.0") < 0, "SemVer: 1.2.0 < 1.10.0");
+    Check(CompareSemVer("v1.2.0", "1.2.0") == 0, "SemVer: v1.2.0 == 1.2.0");
+    Check(CompareSemVer("1.2.1", "1.2.0") > 0, "SemVer: 1.2.1 > 1.2.0");
+
+    Check(IsSafeHttpsUrl("https://github.com/y1092210922-design/BistuLink/releases"), "Updater URL guard allows HTTPS");
+    Check(!IsSafeHttpsUrl("http://github.com/x.exe"), "Updater URL guard blocks HTTP");
+    Check(!IsSafeHttpsUrl("javascript:alert(1)"), "Updater URL guard blocks javascript:");
+    Check(!IsSafeHttpsUrl("file:///C:/Windows/cmd.exe"), "Updater URL guard blocks file://");
+
+    std::string sha_abc;
+    Check(ComputeSha256Hex(reinterpret_cast<const uint8_t*>("abc"), 3, sha_abc) &&
+              sha_abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "CNG SHA-256 matches FIPS test vector for 'abc'");
+
+    std::string fake_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    uint64_t fake_sz = 612352ULL;
+    std::string canonical = BuildCanonicalUpdatePayload("1.3.0", fake_sha, fake_sz);
+    std::string pub_hex, sig_hex;
+    Check(GenerateTestEcdsaKeyAndSign(canonical, pub_hex, sig_hex), "CNG ECDSA P-256 test keygen + sign");
+
+    std::string manifest_json =
+        "{\n"
+        "  \"version\": \"1.3.0\",\n"
+        "  \"release_url\": \"https://github.com/y1092210922-design/BistuLink/releases/tag/v1.3.0\",\n"
+        "  \"download_url\": \"https://github.com/y1092210922-design/BistuLink/releases/download/v1.3.0/BistuLink.exe\",\n"
+        "  \"mirror_url\": \"\",\n"
+        "  \"sha256\": \"" + fake_sha + "\",\n"
+        "  \"size\": " + std::to_string(fake_sz) + ",\n"
+        "  \"notes\": \"测试版更新说明\",\n"
+        "  \"signature\": \"" + sig_hex + "\"\n"
+        "}\n";
+
+    UpdateManifest m;
+    std::string err;
+    Check(ParseUpdateManifestJson(manifest_json, m, &err) && VerifyUpdateManifest(m, &err, pub_hex),
+          "Updater manifest parse + CNG ECDSA P-256 signature verify passes");
+
+    UpdateManifest tampered_ver = m;
+    tampered_ver.version = "1.3.1";
+    Check(!VerifyUpdateManifest(tampered_ver, &err, pub_hex),
+          "Updater rejects manifest with tampered version");
+
+    UpdateManifest tampered_sig = m;
+    tampered_sig.signature_hex[0] = (tampered_sig.signature_hex[0] == 'a') ? 'b' : 'a';
+    Check(!VerifyUpdateManifest(tampered_sig, &err, pub_hex),
+          "Updater rejects manifest with 1-char tampered signature");
+
+    UpdateManifest http_dl = m;
+    http_dl.download_url = "http://evil.example/BistuLink.exe";
+    Check(!VerifyUpdateManifest(http_dl, &err, pub_hex),
+          "Updater rejects non-HTTPS download URL even with valid signature");
+
+    UpdateManifest huge_m = m;
+    huge_m.size = 50ULL * 1024ULL * 1024ULL;
+    Check(!VerifyUpdateManifest(huge_m, &err, pub_hex),
+          "Updater rejects oversized binary (> 16 MB)");
+
+    // PE x64 头校验：当前测试进程 EXE 合法，纯文本文件非法
+    wchar_t self_exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self_exe, MAX_PATH);
+    Check(VerifyPeX64Header(self_exe), "PE x64 header validation accepts current x64 test executable");
+    std::wstring bad_exe = test_dir + L"\\fake.exe";
+    detail::WriteFileAtomicUtf8(bad_exe, "not a pe binary");
+    Check(!VerifyPeX64Header(bad_exe), "PE x64 header validation rejects non-PE file");
+
+    // 更新状态（24h 节流 + 忽略版本）落盘往返
+    Check(ShouldAutoCheckUpdateNow(), "Fresh update state allows initial auto-check");
+    MarkUpdateCheckedNow();
+    Check(!ShouldAutoCheckUpdateNow(), "MarkUpdateCheckedNow throttles auto-check within 24h");
+    Check(SetIgnoredUpdateVersion("1.3.0") && GetIgnoredUpdateVersion() == "1.3.0",
+          "Ignored update version persists across reads");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -497,6 +626,7 @@ int main(int argc, char** argv) {
     std::wstring test_dir = CreateTempTestDir();
     TestPortalCacheIsolationAndDpapiPersistence(test_dir);
     TestLoopbackIntegrationFlows(test_dir);
+    TestUpdaterCryptoAndManifest(test_dir);
     RemoveTempTestDir(test_dir);
 
     // 可选只读在线探针自检（传入 --live-probe 时验证物理口 UDP DNS + Schannel TLS，绝不断网）
