@@ -9,22 +9,75 @@
     --g-canvas: #FAFAFA;
     --g-surface: #FFFFFF;
     --g-subtle: #F2F2F2;
+    --g-seg-bg: #EFEFEF;
     --g-ink: #171717;
+    --g-ink-inv: #FFFFFF;
+    --g-label: #4D4D4D;
     --g-muted: #666666;
     --g-faint: #8F8F8F;
     --g-line: rgba(0, 0, 0, 0.08);
-    --g-line-strong: rgba(0, 0, 0, 0.16);
+    --g-line-med: rgba(0, 0, 0, 0.12);
+    --g-line-strong: rgba(0, 0, 0, 0.18);
+    --g-header-line: #EAEAEA;
+    --g-hover-bg: #F2F2F2;
+    --g-btn-primary-bg: #171717;
+    --g-btn-primary-hover: #333333;
+    --g-btn-primary-active: #000000;
+    --g-switch-off: #E5E5E5;
+    --g-switch-on: #171717;
+    --g-switch-knob: #FFFFFF;
+    --g-ip-bg: #F5F5F5;
+    --g-log-bg: #FAFAFA;
+    --g-log-ink: #444444;
+    --g-grid-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Cpath d='M24 0H0V24' fill='none' stroke='%23000000' stroke-opacity='0.038' stroke-width='1' shape-rendering='crispEdges'/%3E%3C/svg%3E");
     --g-blue: #0070F3;
     --g-green: #00A656;
+    --g-green-ink: #0E6F3D;
     --g-amber: #D97706;
+    --g-amber-ink: #A15C07;
     --g-red: #E5484D;
+    --g-red-ink: #C72C32;
     --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
     --font-mono: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  }
+
+  html[data-theme="dark"] {
+    --g-canvas: #0A0A0A;
+    --g-surface: #141414;
+    --g-subtle: #1F1F1F;
+    --g-seg-bg: #1C1C1C;
+    --g-ink: #EDEDED;
+    --g-ink-inv: #0A0A0A;
+    --g-label: #B4B4B4;
+    --g-muted: #999999;
+    --g-faint: #737373;
+    --g-line: rgba(255, 255, 255, 0.10);
+    --g-line-med: rgba(255, 255, 255, 0.15);
+    --g-line-strong: rgba(255, 255, 255, 0.24);
+    --g-header-line: #242424;
+    --g-hover-bg: #242424;
+    --g-btn-primary-bg: #EDEDED;
+    --g-btn-primary-hover: #D4D4D4;
+    --g-btn-primary-active: #FFFFFF;
+    --g-switch-off: #2E2E2E;
+    --g-switch-on: #EDEDED;
+    --g-switch-knob: #0A0A0A;
+    --g-ip-bg: #1E1E1E;
+    --g-log-bg: #0E0E0E;
+    --g-log-ink: #C2C2C2;
+    --g-grid-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Cpath d='M24 0H0V24' fill='none' stroke='%23FFFFFF' stroke-opacity='0.045' stroke-width='1' shape-rendering='crispEdges'/%3E%3C/svg%3E");
+    --g-green-ink: #38D383;
+    --g-amber-ink: #F5A623;
+    --g-red-ink: #FF6B6F;
   }
 
   * {
     box-sizing: border-box;
     -webkit-font-smoothing: antialiased;
+  }
+
+  html.theme-switching *, html.theme-switching *::before, html.theme-switching *::after {
+    transition: none !important;
   }
 
   html, body {
@@ -41,35 +94,25 @@
     user-select: none;
   }
 
-  ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
-  }
-  ::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  ::-webkit-scrollbar-thumb {
-    background: rgba(0, 0, 0, 0.14);
-    border-radius: 999px;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: rgba(0, 0, 0, 0.24);
-  }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--g-line-med); border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--g-line-strong); }
 
   .app {
     display: flex;
     flex-direction: column;
     min-height: 100vh;
     background-color: var(--g-canvas);
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Cpath d='M24 0H0V24' fill='none' stroke='%23000000' stroke-opacity='0.038' stroke-width='1' shape-rendering='crispEdges'/%3E%3C/svg%3E");
+    background-image: var(--g-grid-svg);
     background-size: 24px 24px;
   }
 
-  /* 顶部通栏 — 完全复刻 #14 Geist 纯白通栏 + 1px 锐利底线 */
+  /* 顶部通栏 — Geist Monochrome 零渐变 */
   .cn-header {
     background: var(--g-surface);
     padding: 14px 18px;
-    border-bottom: 1px solid #EAEAEA;
+    border-bottom: 1px solid var(--g-header-line);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -87,8 +130,8 @@
     width: 26px;
     height: 26px;
     border-radius: 6px;
-    background: #171717;
-    color: #FFFFFF;
+    background: var(--g-btn-primary-bg);
+    color: var(--g-ink-inv);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -99,7 +142,7 @@
     margin: 0;
     font-size: 15px;
     font-weight: 600;
-    color: #171717;
+    color: var(--g-ink);
     letter-spacing: -0.03em;
     line-height: 1.2;
   }
@@ -119,9 +162,9 @@
     border-radius: 999px;
     font-size: 11.5px;
     font-weight: 500;
-    color: #0E6F3D;
-    background: #FFFFFF;
-    box-shadow: 0 0 0 1px rgba(0, 166, 86, 0.30), 0 1px 2px rgba(0, 0, 0, 0.03);
+    color: var(--g-green-ink);
+    background: var(--g-surface);
+    box-shadow: 0 0 0 1px rgba(0, 166, 86, 0.34), 0 1px 2px rgba(0, 0, 0, 0.04);
     white-space: nowrap;
     flex-shrink: 0;
   }
@@ -135,8 +178,8 @@
   }
 
   .cn-status-pill.is-reconnecting {
-    color: #A15C07;
-    box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.34), 0 1px 2px rgba(0, 0, 0, 0.03);
+    color: var(--g-amber-ink);
+    box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.38), 0 1px 2px rgba(0, 0, 0, 0.04);
   }
   .cn-status-pill.is-reconnecting .cn-dot {
     background: var(--g-amber);
@@ -144,8 +187,8 @@
   }
 
   .cn-status-pill.is-offline {
-    color: #C72C32;
-    box-shadow: 0 0 0 1px rgba(229, 72, 77, 0.34), 0 1px 2px rgba(0, 0, 0, 0.03);
+    color: var(--g-red-ink);
+    box-shadow: 0 0 0 1px rgba(229, 72, 77, 0.38), 0 1px 2px rgba(0, 0, 0, 0.04);
   }
   .cn-status-pill.is-offline .cn-dot {
     background: var(--g-red);
@@ -156,7 +199,6 @@
     50% { opacity: 0.35; }
   }
 
-  /* 主体内容区 */
   .cn-body {
     padding: 14px 18px 16px;
     display: flex;
@@ -164,6 +206,36 @@
     gap: 11px;
     flex: 1;
   }
+
+  /* 安全熔断/陌生门户拦截条（默认隐藏） */
+  .cn-alert {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: 7px;
+    background: var(--g-surface);
+    box-shadow: 0 0 0 1px rgba(229, 72, 77, 0.42);
+    font-size: 11.5px;
+    color: var(--g-red-ink);
+  }
+  .cn-alert.show { display: flex; }
+  .cn-alert-text { flex: 1; min-width: 0; line-height: 1.4; }
+  .cn-alert-btn {
+    border: none;
+    background: var(--g-btn-primary-bg);
+    color: var(--g-ink-inv);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 4px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .cn-alert-btn:hover { background: var(--g-btn-primary-hover); }
 
   /* 当前出口物理网卡卡片 */
   .cn-net-card {
@@ -206,18 +278,18 @@
     background: var(--g-subtle);
     padding: 1px 6px;
     border-radius: 4px;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.06);
+    box-shadow: 0 0 0 1px var(--g-line);
     flex-shrink: 0;
   }
 
   .cn-net-ip {
     font-family: var(--font-mono);
     font-size: 11.5px;
-    color: #171717;
-    background: #F5F5F5;
+    color: var(--g-ink);
+    background: var(--g-ip-bg);
     padding: 2px 7px;
     border-radius: 4px;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.07);
+    box-shadow: 0 0 0 1px var(--g-line);
     user-select: text;
     flex-shrink: 0;
   }
@@ -238,10 +310,18 @@
     white-space: nowrap;
   }
 
+  .cn-net-ops {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
   .cn-link-btn {
     border: none;
     background: transparent;
     color: var(--g-ink);
+    font-family: inherit;
     font-size: 11.5px;
     font-weight: 500;
     padding: 2px 6px;
@@ -250,9 +330,9 @@
     flex-shrink: 0;
     transition: background 0.14s ease;
   }
-  .cn-link-btn:hover {
-    background: #F0F0F0;
-  }
+  .cn-link-btn:hover { background: var(--g-hover-bg); }
+  .cn-link-btn.is-muted { color: var(--g-muted); }
+  .cn-link-btn.is-muted:hover { color: var(--g-red-ink); }
 
   /* 表单字段 */
   .cn-grid-2 {
@@ -270,7 +350,7 @@
   .cn-label {
     font-size: 12px;
     font-weight: 500;
-    color: #4D4D4D;
+    color: var(--g-label);
     letter-spacing: -0.01em;
     display: flex;
     align-items: center;
@@ -299,33 +379,16 @@
     font-family: inherit;
     font-size: 13px;
     outline: none;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12);
+    box-shadow: 0 0 0 1px var(--g-line-med);
     transition: box-shadow 0.15s ease;
     user-select: text;
   }
 
-  .cn-input.has-eye {
-    padding-right: 34px;
-  }
-
-  .cn-input.mono {
-    font-family: var(--font-mono);
-    font-size: 12.5px;
-  }
-
-  .cn-input::placeholder {
-    color: #999999;
-    font-family: var(--font-sans);
-    font-size: 12px;
-  }
-
-  .cn-input:hover {
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.24);
-  }
-
-  .cn-input:focus {
-    box-shadow: 0 0 0 1px #171717, 0 0 0 4px rgba(0, 112, 243, 0.14);
-  }
+  .cn-input.has-eye { padding-right: 34px; }
+  .cn-input.mono { font-family: var(--font-mono); font-size: 12.5px; }
+  .cn-input::placeholder { color: var(--g-faint); font-family: var(--font-sans); font-size: 12px; }
+  .cn-input:hover { box-shadow: 0 0 0 1px var(--g-line-strong); }
+  .cn-input:focus { box-shadow: 0 0 0 1px var(--g-ink), 0 0 0 4px rgba(0, 112, 243, 0.16); }
 
   .cn-eye-btn {
     position: absolute;
@@ -334,32 +397,29 @@
     height: 24px;
     border: none;
     background: transparent;
-    color: #777777;
+    color: var(--g-muted);
     border-radius: 4px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
-  .cn-eye-btn:hover {
-    color: #171717;
-    background: #F2F2F2;
-  }
+  .cn-eye-btn:hover { color: var(--g-ink); background: var(--g-hover-bg); }
 
   /* 运营商分段选择 */
   .cn-seg {
     display: flex;
     gap: 2px;
     padding: 3px;
-    background: #EFEFEF;
+    background: var(--g-seg-bg);
     border-radius: 7px;
-    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+    box-shadow: inset 0 0 0 1px var(--g-line);
   }
 
   .cn-seg button {
     flex: 1;
     background: transparent;
-    color: #666666;
+    color: var(--g-muted);
     border: none;
     border-radius: 5px;
     padding: 6px 8px;
@@ -371,23 +431,16 @@
     white-space: nowrap;
   }
 
-  .cn-seg button:hover {
-    color: #171717;
-  }
-
+  .cn-seg button:hover { color: var(--g-ink); }
   .cn-seg button.is-active {
-    background: #FFFFFF;
-    color: #171717;
+    background: var(--g-surface);
+    color: var(--g-ink);
     font-weight: 600;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.06);
+    box-shadow: 0 0 0 1px var(--g-line), 0 1px 3px rgba(0, 0, 0, 0.08);
   }
 
   /* 开关项 */
-  .cn-switches {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
+  .cn-switches { display: flex; flex-direction: column; gap: 7px; }
 
   .cn-switch {
     display: flex;
@@ -398,39 +451,23 @@
     border-radius: 7px;
     background: var(--g-surface);
     box-shadow: 0 0 0 1px var(--g-line);
-    color: #171717;
+    color: var(--g-ink);
     font-size: 12.5px;
     cursor: pointer;
     transition: box-shadow 0.15s ease;
   }
+  .cn-switch:hover { box-shadow: 0 0 0 1px var(--g-line-strong); }
 
-  .cn-switch:hover {
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.16);
-  }
-
-  .cn-switch-text {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-
-  .cn-switch-title {
-    font-size: 12.5px;
-    font-weight: 500;
-    color: #171717;
-  }
-
-  .cn-switch-desc {
-    font-size: 11px;
-    color: var(--g-muted);
-  }
+  .cn-switch-text { display: flex; flex-direction: column; gap: 1px; }
+  .cn-switch-title { font-size: 12.5px; font-weight: 500; color: var(--g-ink); }
+  .cn-switch-desc { font-size: 11px; color: var(--g-muted); }
 
   .cn-switch-track {
     width: 34px;
     height: 19px;
     border-radius: 999px;
-    background: #E5E5E5;
-    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+    background: var(--g-switch-off);
+    box-shadow: inset 0 0 0 1px var(--g-line);
     position: relative;
     flex-shrink: 0;
     transition: background 0.16s ease, box-shadow 0.16s ease;
@@ -443,21 +480,20 @@
     width: 15px;
     height: 15px;
     border-radius: 50%;
-    background: #FFFFFF;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+    background: var(--g-switch-knob);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
     transition: transform 0.16s ease;
   }
+  html:not([data-theme="dark"]) .cn-switch-knob { background: #FFFFFF; }
+  html[data-theme="dark"] .cn-switch:not(.is-on) .cn-switch-knob { background: #A3A3A3; }
 
   .cn-switch.is-on .cn-switch-track {
-    background: #171717;
-    box-shadow: 0 0 0 1px #171717;
+    background: var(--g-switch-on);
+    box-shadow: 0 0 0 1px var(--g-switch-on);
   }
+  .cn-switch.is-on .cn-switch-knob { transform: translateX(15px); }
 
-  .cn-switch.is-on .cn-switch-knob {
-    transform: translateX(15px);
-  }
-
-  /* 折叠区：其他 Dr.COM 高校预设 / 日志 */
+  /* 折叠区 */
   .cn-adv {
     background: var(--g-surface);
     border-radius: 8px;
@@ -466,107 +502,66 @@
     box-shadow: 0 0 0 1px var(--g-line);
     transition: box-shadow 0.15s ease;
   }
-
-  .cn-adv[open] {
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.15), 0 4px 12px rgba(0, 0, 0, 0.04);
-  }
-
+  .cn-adv[open] { box-shadow: 0 0 0 1px var(--g-line-med), 0 4px 12px rgba(0, 0, 0, 0.05); }
   .cn-adv summary {
     cursor: pointer;
     list-style: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    color: #171717;
+    color: var(--g-ink);
     font-size: 12px;
     font-weight: 600;
     letter-spacing: -0.01em;
   }
-
-  .cn-adv summary::-webkit-details-marker {
-    display: none;
-  }
-
-  .cn-adv summary::after {
-    content: "▸";
-    font-size: 11px;
-    color: #777777;
-    transition: transform 0.16s ease;
-  }
-
-  .cn-adv[open] summary::after {
-    transform: rotate(90deg);
-  }
+  .cn-adv summary::-webkit-details-marker { display: none; }
+  .cn-adv summary::after { content: "▸"; font-size: 11px; color: var(--g-muted); transition: transform 0.16s ease; }
+  .cn-adv[open] summary::after { transform: rotate(90deg); }
 
   .cn-adv-body {
     margin-top: 10px;
     padding-top: 9px;
-    border-top: 1px solid #EFEFEF;
+    border-top: 1px solid var(--g-line);
     display: flex;
     flex-direction: column;
     gap: 9px;
   }
 
-  .cn-presets {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
+  .cn-presets { display: flex; flex-wrap: wrap; gap: 6px; }
   .cn-chip {
     border: none;
-    background: #F4F4F4;
-    color: #444444;
+    background: var(--g-subtle);
+    color: var(--g-label);
     font-family: inherit;
     font-size: 11.5px;
     font-weight: 500;
     padding: 4px 9px;
     border-radius: 5px;
     cursor: pointer;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.07);
+    box-shadow: 0 0 0 1px var(--g-line);
     transition: background 0.14s ease, color 0.14s ease;
   }
-
-  .cn-chip:hover {
-    background: #EBEBEB;
-    color: #171717;
-  }
-
+  .cn-chip:hover { background: var(--g-hover-bg); color: var(--g-ink); }
   .cn-chip.is-active {
-    background: #171717;
-    color: #FFFFFF;
-    box-shadow: 0 0 0 1px #171717;
+    background: var(--g-btn-primary-bg);
+    color: var(--g-ink-inv);
+    box-shadow: 0 0 0 1px var(--g-btn-primary-bg);
   }
 
-  .cn-probe-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
+  .cn-probe-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .cn-probe-msg { font-size: 11.5px; line-height: 1.35; color: var(--g-muted); min-width: 0; flex: 1; word-break: break-word; }
+  .cn-probe-msg.ok { color: var(--g-green-ink); }
+  .cn-probe-msg.err { color: var(--g-red-ink); }
 
-  .cn-probe-msg {
-    font-size: 11.5px;
-    line-height: 1.35;
-    color: var(--g-muted);
-    min-width: 0;
-    flex: 1;
-    word-break: break-word;
-  }
-
-  .cn-probe-msg.ok { color: #0E6F3D; }
-  .cn-probe-msg.err { color: #C72C32; }
-
-  /* 运行日志折叠列表 */
   .cn-log-box {
     font-family: var(--font-mono);
     font-size: 11px;
     line-height: 1.5;
-    color: #444444;
-    background: #FAFAFA;
+    color: var(--g-log-ink);
+    background: var(--g-log-bg);
     border-radius: 6px;
     padding: 8px 10px;
-    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+    box-shadow: inset 0 0 0 1px var(--g-line);
     max-height: 116px;
     overflow-y: auto;
     user-select: text;
@@ -575,17 +570,12 @@
   }
 
   /* 底部按钮行 */
-  .cn-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 2px;
-  }
+  .cn-actions { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
 
   .cn-btn-primary {
     flex: 1;
-    background: #171717;
-    color: #FFFFFF;
+    background: var(--g-btn-primary-bg);
+    color: var(--g-ink-inv);
     border: none;
     border-radius: 6px;
     padding: 9px 16px;
@@ -594,27 +584,16 @@
     font-weight: 500;
     letter-spacing: -0.01em;
     cursor: pointer;
-    box-shadow: 0 0 0 1px #171717, 0 2px 4px rgba(0, 0, 0, 0.12);
+    box-shadow: 0 0 0 1px var(--g-btn-primary-bg), 0 2px 4px rgba(0, 0, 0, 0.12);
     transition: background 0.14s ease, transform 0.1s ease;
   }
-
-  .cn-btn-primary:hover {
-    background: #333333;
-  }
-
-  .cn-btn-primary:active {
-    background: #000000;
-    transform: scale(0.99);
-  }
-
-  .cn-btn-primary:disabled {
-    opacity: 0.55;
-    cursor: default;
-  }
+  .cn-btn-primary:hover { background: var(--g-btn-primary-hover); }
+  .cn-btn-primary:active { background: var(--g-btn-primary-active); transform: scale(0.99); }
+  .cn-btn-primary:disabled { opacity: 0.55; cursor: default; }
 
   .cn-btn-ghost {
-    background: #FFFFFF;
-    color: #171717;
+    background: var(--g-surface);
+    color: var(--g-ink);
     border: none;
     border-radius: 6px;
     padding: 9px 13px;
@@ -622,43 +601,29 @@
     font-size: 12.5px;
     font-weight: 500;
     cursor: pointer;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.11);
+    box-shadow: 0 0 0 1px var(--g-line-med);
     transition: background 0.14s ease, box-shadow 0.14s ease;
     white-space: nowrap;
   }
+  .cn-btn-ghost:hover { background: var(--g-hover-bg); box-shadow: 0 0 0 1px var(--g-line-strong); }
+  .cn-btn-sm { padding: 5px 10px; font-size: 11.5px; }
 
-  .cn-btn-ghost:hover {
-    background: #F5F5F5;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.20);
-  }
-
-  .cn-btn-sm {
-    padding: 5px 10px;
-    font-size: 11.5px;
-  }
-
-  /* 底部轻提示条 */
+  /* 轻提示条 */
   .cn-toast {
     font-size: 11.5px;
     padding: 7px 10px;
     border-radius: 6px;
-    background: #FFFFFF;
-    color: #171717;
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.10);
+    background: var(--g-surface);
+    color: var(--g-ink);
+    box-shadow: 0 0 0 1px var(--g-line-med);
     display: none;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
   }
   .cn-toast.show { display: flex; }
-  .cn-toast.ok {
-    color: #0E6F3D;
-    box-shadow: 0 0 0 1px rgba(0, 166, 86, 0.30);
-  }
-  .cn-toast.err {
-    color: #C72C32;
-    box-shadow: 0 0 0 1px rgba(229, 72, 77, 0.32);
-  }
+  .cn-toast.ok { color: var(--g-green-ink); box-shadow: 0 0 0 1px rgba(0, 166, 86, 0.34); }
+  .cn-toast.err { color: var(--g-red-ink); box-shadow: 0 0 0 1px rgba(229, 72, 77, 0.36); }
   .cn-toast-star {
     display: none;
     background: none;
@@ -667,7 +632,7 @@
     font-family: inherit;
     font-size: 11.5px;
     font-weight: 600;
-    color: #171717;
+    color: var(--g-ink);
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;
@@ -684,21 +649,16 @@
     font-size: 11px;
     color: var(--g-faint);
   }
-  .cn-footer-right {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-  }
+  .cn-footer-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .cn-star-pill {
     display: inline-flex;
     align-items: center;
     gap: 3px;
     padding: 2px 8px;
     border-radius: 999px;
-    background: #FFFFFF;
-    color: #171717;
-    border: 1px solid rgba(0, 0, 0, 0.14);
+    background: var(--g-surface);
+    color: var(--g-ink);
+    border: 1px solid var(--g-line-med);
     font-family: inherit;
     font-size: 11px;
     font-weight: 500;
@@ -706,13 +666,11 @@
     transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
   }
   .cn-star-pill:hover {
-    background: #171717;
-    color: #FFFFFF;
-    border-color: #171717;
+    background: var(--g-btn-primary-bg);
+    color: var(--g-ink-inv);
+    border-color: var(--g-btn-primary-bg);
   }
-  .cn-star-pill:active {
-    transform: scale(0.97);
-  }
+  .cn-star-pill:active { transform: scale(0.97); }
 </style>
 </head>
 <body>
@@ -721,7 +679,7 @@
       <div class="cn-brand">
         <span class="cn-mark" aria-hidden="true">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-            <path d="M8 2.2L14 13.2H2L8 2.2Z" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round"/>
+            <path d="M8 2.2L14 13.2H2L8 2.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
           </svg>
         </span>
         <div>
@@ -736,6 +694,12 @@
     </header>
 
     <main class="cn-body">
+      <!-- 按需显示的熔断/陌生门户安全拦截提示条 -->
+      <div id="alertBanner" class="cn-alert">
+        <span id="alertText" class="cn-alert-text"></span>
+        <button id="btnAlertAction" class="cn-alert-btn" type="button"></button>
+      </div>
+
       <!-- 当前物理出口状态卡 -->
       <section class="cn-net-card">
         <div class="cn-net-top">
@@ -746,8 +710,11 @@
           <span id="netIp" class="cn-net-ip">--.--.--.--</span>
         </div>
         <div class="cn-net-bottom">
-          <span id="netMeta" class="cn-net-meta">WinHTTP 直连模式 · 自动绕过系统代理</span>
-          <button id="btnCheckNow" class="cn-link-btn" type="button">立即检测</button>
+          <span id="netMeta" class="cn-net-meta">物理口直通引擎 · 穿透系统代理与 TUN</span>
+          <span class="cn-net-ops">
+            <button id="btnCheckNow" class="cn-link-btn" type="button">立即检测</button>
+            <button id="btnLogout" class="cn-link-btn is-muted" type="button" title="向网关发送注销下线请求">注销</button>
+          </span>
         </div>
       </section>
 
@@ -801,7 +768,7 @@
         <div id="swAutoReconnect" class="cn-switch is-on" role="switch" aria-checked="true" tabindex="0">
           <div class="cn-switch-text">
             <span class="cn-switch-title">断/连 Wi-Fi 或以太网无法上网时自动连接</span>
-            <span class="cn-switch-desc">内核监听网卡切换，不抢手动断开的 Wi-Fi 开关</span>
+            <span class="cn-switch-desc">内核事件监听 + 休眠唤醒秒复检，不抢手动开关</span>
           </div>
           <span class="cn-switch-track"><span class="cn-switch-knob"></span></span>
         </div>
@@ -831,7 +798,7 @@
             </div>
           </div>
           <div class="cn-probe-row">
-            <span id="probeMsg" class="cn-probe-msg">可一键探测门户端口与协议类型</span>
+            <span id="probeMsg" class="cn-probe-msg">可一键探测门户端口与 Dr.COM 协议指纹</span>
             <button id="btnProbe" class="cn-btn-ghost cn-btn-sm" type="button">自动探测门户</button>
           </div>
         </div>
@@ -866,7 +833,7 @@
       <span>关闭窗口后自动缩入右下角托盘守护（~3 MB）</span>
       <span class="cn-footer-right">
         <button id="btnFooterStar" class="cn-star-pill" type="button" title="在 GitHub 上给项目点个 Star">☆ Star 开源</button>
-        <span>v1.0.4</span>
+        <span id="verLabel">v1.1.0</span>
       </span>
     </footer>
   </div>
@@ -877,10 +844,12 @@
     preset: "bistu",
     autoStart: true,
     autoReconnect: true,
+    lastHostAutoStart: null,
     hasPassword: false,
-    passwordLen: 0,
     hydrated: false,
     waitingCheckToast: false,
+    untrustedHost: "",
+    alertActionMode: "",
     toastTimer: null
   };
 
@@ -889,6 +858,19 @@
     "drcom-801": { portalUrl: "http://10.0.0.1/",         port: 801, suffix: "" },
     "drcom-80":  { portalUrl: "http://10.0.0.1/",         port: 80,  suffix: "" }
   };
+
+  // 初始跟随浏览器系统深色偏好，切换主题时临时关闭过渡防止文字/背景异步闪帧
+  function applyTheme(dark) {
+    const next = dark ? "dark" : "light";
+    if (document.documentElement.getAttribute("data-theme") === next) return;
+    document.documentElement.classList.add("theme-switching");
+    document.documentElement.setAttribute("data-theme", next);
+    void document.documentElement.offsetHeight;
+    document.documentElement.classList.remove("theme-switching");
+  }
+  if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+    applyTheme(true);
+  }
 
   function postToNative(payload) {
     if (window.chrome && window.chrome.webview) {
@@ -936,10 +918,34 @@
   }
 
   function applyState(msg) {
+    if (typeof msg.darkMode === "boolean") applyTheme(msg.darkMode);
+    if (msg.version) document.getElementById("verLabel").textContent = "v" + msg.version;
+
     const pill = document.getElementById("statusPill");
     const stText = document.getElementById("statusText");
     pill.className = "cn-status-pill" + (msg.status === "reconnecting" ? " is-reconnecting" : msg.status === "offline" ? " is-offline" : "");
     stText.textContent = msg.statusText || "未知";
+
+    const alertBanner = document.getElementById("alertBanner");
+    const alertText = document.getElementById("alertText");
+    const alertBtn = document.getElementById("btnAlertAction");
+    if (msg.untrustedPortalHost) {
+      state.untrustedHost = msg.untrustedPortalHost;
+      state.alertActionMode = "trust";
+      alertText.textContent = "已拦截陌生认证门户 " + msg.untrustedPortalHost + "，防止密码外泄。如确认是本校门户可信任加入白名单。";
+      alertBtn.textContent = "信任此门户";
+      alertBanner.classList.add("show");
+    } else if (msg.authPaused) {
+      state.untrustedHost = "";
+      state.alertActionMode = "resume";
+      alertText.textContent = msg.authPauseReason || "后台自动认证已暂停，请确认账号密码或网费后重试。";
+      alertBtn.textContent = "解除暂停并重试";
+      alertBanner.classList.add("show");
+    } else {
+      state.untrustedHost = "";
+      state.alertActionMode = "";
+      alertBanner.classList.remove("show");
+    }
 
     const net = msg.net || {};
     document.getElementById("netName").textContent = net.hasValidIp ? (net.adapterName || "物理网卡") : "未连接物理网络";
@@ -954,31 +960,38 @@
     if (state.waitingCheckToast && msg.status !== "reconnecting") {
       state.waitingCheckToast = false;
       const ok = (msg.status === "online");
-      showToast(msg.lastAction || (ok ? "直连外网校验正常" : "当前出口无法上网"), ok ? "ok" : "err", ok ? 6000 : 3500, ok);
+      showToast(msg.lastAction || (ok ? "物理直连外网校验正常" : "当前出口无法上网"), ok ? "ok" : "err", ok ? 6000 : 3500, ok);
     }
 
     const cfg = msg.config;
-    if (cfg && !state.hydrated) {
-      state.hydrated = true;
-      document.getElementById("inpUser").value = cfg.username || "";
-      state.hasPassword = !!cfg.hasPassword;
-      state.passwordLen = cfg.passwordLen || 0;
-      const inpPass = document.getElementById("inpPass");
-      if (state.hasPassword) {
-        inpPass.value = "";
-        inpPass.placeholder = "已加密（" + state.passwordLen + "位）";
-        document.getElementById("pwdHint").textContent = "已加密 · 留空不变";
-      }
-      setService(cfg.service || "1");
-      setPresetChip(cfg.preset || "bistu");
-      document.getElementById("inpPortal").value = cfg.portalUrl || "http://lan.bistu.edu.cn/";
-      document.getElementById("inpPort").value = String(cfg.port || 801);
-      document.getElementById("inpSuffix").value = cfg.suffix || "";
+    if (cfg) {
+      if (!state.hydrated) {
+        state.hydrated = true;
+        document.getElementById("inpUser").value = cfg.username || "";
+        state.hasPassword = !!cfg.hasPassword;
+        const inpPass = document.getElementById("inpPass");
+        if (state.hasPassword) {
+          inpPass.value = "";
+          inpPass.placeholder = "已加密（留空不变）";
+          document.getElementById("pwdHint").textContent = "已加密 · 留空不变";
+        }
+        setService(cfg.service || "1");
+        setPresetChip(cfg.preset || "bistu");
+        document.getElementById("inpPortal").value = cfg.portalUrl || "http://lan.bistu.edu.cn/";
+        document.getElementById("inpPort").value = String(cfg.port || 801);
+        document.getElementById("inpSuffix").value = cfg.suffix || "";
 
-      state.autoStart = !!cfg.autoStart;
-      state.autoReconnect = !!cfg.autoReconnect;
-      setSwitch(document.getElementById("swAutoStart"), state.autoStart);
-      setSwitch(document.getElementById("swAutoReconnect"), state.autoReconnect);
+        state.autoStart = !!cfg.autoStart;
+        state.lastHostAutoStart = !!cfg.autoStart;
+        state.autoReconnect = !!cfg.autoReconnect;
+        setSwitch(document.getElementById("swAutoStart"), state.autoStart);
+        setSwitch(document.getElementById("swAutoReconnect"), state.autoReconnect);
+      } else if (state.lastHostAutoStart !== !!cfg.autoStart) {
+        // 修复单向 hydration Bug：托盘右键菜单切换「开机自动启动」时实时同步 UI 开关
+        state.lastHostAutoStart = !!cfg.autoStart;
+        state.autoStart = !!cfg.autoStart;
+        setSwitch(document.getElementById("swAutoStart"), state.autoStart);
+      }
     }
   }
 
@@ -996,7 +1009,7 @@
         document.getElementById("inpPass").placeholder = "已加密（留空不变）";
         document.getElementById("pwdHint").textContent = "已加密 · 留空不变";
       }
-      showToast(msg.message || (msg.ok ? "已保存" : "保存失败"), msg.ok ? "ok" : "err", msg.ok ? 6500 : 4000, !!msg.ok);
+      showToast(msg.message || (msg.ok ? "已保存" : "保存失败"), msg.ok ? "ok" : "err", msg.ok ? 6500 : 4500, !!msg.ok);
     } else if (msg.type === "probeResult") {
       const btn = document.getElementById("btnProbe");
       btn.disabled = false;
@@ -1007,8 +1020,10 @@
       if (msg.ok && msg.detectedPort) {
         document.getElementById("inpPort").value = String(msg.detectedPort);
       }
-    } else if (msg.type === "diagResult") {
-      showToast(msg.message || "导出完成", msg.ok ? "ok" : "err", 4000);
+    } else if (msg.type === "diagResult" || msg.type === "trustResult") {
+      showToast(msg.message || "操作完成", msg.ok ? "ok" : "err", 4000);
+    } else if (msg.type === "logoutResult") {
+      if (!msg.cancelled) showToast(msg.message || "注销操作已完成", msg.ok ? "ok" : "err", 4500);
     }
   }
 
@@ -1058,20 +1073,21 @@
     inp.type = (inp.type === "password") ? "text" : "password";
   });
 
-  document.getElementById("btnSave").addEventListener("click", () => {
+  function submitSave() {
+    const btn = document.getElementById("btnSave");
+    if (btn.disabled) return;
     const username = document.getElementById("inpUser").value.trim();
     const password = document.getElementById("inpPass").value;
     if (!username) {
-      showToast("请先输入学号或校园网账号。", "err");
+      showToast("请先输入学号或校园网账号。", "err", 3500);
       document.getElementById("inpUser").focus();
       return;
     }
     if (!password && !state.hasPassword) {
-      showToast("首次配置请输入校园网密码。", "err");
+      showToast("首次配置请输入校园网密码。", "err", 3500);
       document.getElementById("inpPass").focus();
       return;
     }
-    const btn = document.getElementById("btnSave");
     btn.disabled = true;
     btn.textContent = "保存并检测中…";
     postToNative({
@@ -1086,19 +1102,45 @@
       autoStart: state.autoStart,
       autoReconnect: state.autoReconnect
     });
+  }
+
+  document.getElementById("btnSave").addEventListener("click", submitSave);
+
+  // 所有文本输入框支持 Enter 回车提交
+  ["inpUser", "inpPass", "inpPortal", "inpPort", "inpSuffix"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener("keydown", e => {
+        if (e.key === "Enter") { e.preventDefault(); submitSave(); }
+      });
+    }
   });
 
   document.getElementById("btnCheckNow").addEventListener("click", () => {
     state.waitingCheckToast = true;
-    showToast("正在执行直连检测…", "", 0);
+    showToast("正在执行物理直连检测…", "", 0);
     postToNative({ type: "checkNow", force: false });
+  });
+
+  document.getElementById("btnLogout").addEventListener("click", () => {
+    postToNative({ type: "logout" });
+  });
+
+  document.getElementById("btnAlertAction").addEventListener("click", () => {
+    if (state.alertActionMode === "trust" && state.untrustedHost) {
+      postToNative({ type: "trustPortal", host: state.untrustedHost });
+    } else if (state.alertActionMode === "resume") {
+      state.waitingCheckToast = true;
+      showToast("正在解除暂停并重新认证…", "", 0);
+      postToNative({ type: "resumeAuth" });
+    }
   });
 
   document.getElementById("btnProbe").addEventListener("click", () => {
     const btn = document.getElementById("btnProbe");
     btn.disabled = true;
     btn.textContent = "探测中…";
-    document.getElementById("probeMsg").textContent = "正在直连探测门户与端口…";
+    document.getElementById("probeMsg").textContent = "正在通过物理口直连探测门户与端口…";
     document.getElementById("probeMsg").className = "cn-probe-msg";
     postToNative({
       type: "probe",
@@ -1123,7 +1165,6 @@
     postToNative({ type: "openGithub" });
   });
 
-  // 通知 C++ 宿主界面已就绪，拉取实时状态
   window.addEventListener("DOMContentLoaded", () => {
     postToNative({ type: "init" });
   });

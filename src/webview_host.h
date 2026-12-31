@@ -5,6 +5,7 @@
 
 #include <windows.h>
 #include <functional>
+#include <memory>
 #include <string>
 
 namespace bistulink {
@@ -23,9 +24,11 @@ public:
     bool Attach(HWND parent_hwnd,
                 const std::wstring& user_data_dir,
                 const std::string& html_utf8,
+                bool dark_mode,
                 WebMessageCallback on_message,
                 WebReadyCallback on_ready);
 
+    void SetDarkMode(bool dark_mode);
     void ResizeToParent();
     void PostJson(const std::string& json_utf8);
     void Destroy();
@@ -33,7 +36,7 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_ = nullptr;
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace bistulink

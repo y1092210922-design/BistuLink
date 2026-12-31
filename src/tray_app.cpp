@@ -2,17 +2,19 @@
 #include "resource.h"
 #include "webview_host.h"
 
+#include <dbghelp.h>
 #include <dwmapi.h>
 #include <objbase.h>
 #include <shellapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #pragma comment(lib, "dwmapi.lib")
@@ -25,9 +27,10 @@ namespace {
 
 using namespace bistulink;
 
-constexpr wchar_t kHiddenClass[]   = L"BistuLinkTrayHiddenClass";
-constexpr wchar_t kSettingsClass[] = L"BistuLinkSettingsWindowClass";
-constexpr wchar_t kGithubUrl[]     = L"https://github.com/y1092210922-design/BistuLink";
+constexpr wchar_t kHiddenClass[]       = L"BistuLinkTrayHiddenClass";
+constexpr wchar_t kSettingsClass[]     = L"BistuLinkSettingsWindowClass";
+constexpr wchar_t kGithubUrl[]         = L"https://github.com/y1092210922-design/BistuLink";
+constexpr wchar_t kWebView2Download[]  = L"https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/";
 
 constexpr UINT WM_APP_TRAY          = WM_APP + 1;
 constexpr UINT WM_APP_STATE_PUSH    = WM_APP + 2;
@@ -43,8 +46,9 @@ constexpr UINT IDM_FORCE_LOGIN  = 2004;
 constexpr UINT IDM_AUTO_START   = 2005;
 constexpr UINT IDM_EXPORT_DIAG  = 2006;
 constexpr UINT IDM_OPEN_DIR     = 2007;
-constexpr UINT IDM_HIDE_TRAY    = 2009;
 constexpr UINT IDM_EXIT         = 2008;
+constexpr UINT IDM_HIDE_TRAY    = 2009;
+constexpr UINT IDM_LOGOUT       = 2010;
 
 HINSTANCE g_hInst = nullptr;
 HWND g_hHiddenWnd = nullptr;
@@ -52,6 +56,7 @@ HWND g_hSettingsWnd = nullptr;
 NOTIFYICONDATAW g_nid{};
 bool g_tray_added = false;
 bool g_tray_hidden = false;
+bool g_dark_mode = false;
 
 HICON g_icon_online = nullptr;
 HICON g_icon_warn = nullptr;
@@ -61,9 +66,76 @@ HICON g_icon_app = nullptr;
 std::unique_ptr<WebViewHost> g_webview;
 Config g_cfg;
 std::mutex g_cfg_mutex;
+std::atomic<uint64_t> g_probe_seq{0};
 
 // ---------------------------------------------------------------------
-// Procedural Anti-Aliased Geist Monochrome Status Icon (Zero .ico file)
+// Crash MiniDump Fallback (Dynamic dbghelp.dll, zero extra runtime deps)
+// ---------------------------------------------------------------------
+LONG WINAPI OnUnhandledCrash(EXCEPTION_POINTERS* ep) {
+    using MiniDumpWriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
+                                              PMINIDUMP_EXCEPTION_INFORMATION,
+                                              PMINIDUMP_USER_STREAM_INFORMATION,
+                                              PMINIDUMP_CALLBACK_INFORMATION);
+    HMODULE hDbg = LoadLibraryW(L"dbghelp.dll");
+    if (hDbg) {
+        auto pWrite = reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(hDbg, "MiniDumpWriteDump"));
+        if (pWrite) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            wchar_t fname[128]{};
+            swprintf_s(fname, L"\\crash-%04u%02u%02u-%02u%02u%02u.dmp",
+                       st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+            std::wstring path = GetDataDir() + fname;
+            HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                MINIDUMP_EXCEPTION_INFORMATION mei{};
+                mei.ThreadId = GetCurrentThreadId();
+                mei.ExceptionPointers = ep;
+                mei.ClientPointers = FALSE;
+                pWrite(GetCurrentProcess(), GetCurrentProcessId(), hf, MiniDumpNormal, &mei, nullptr, nullptr);
+                CloseHandle(hf);
+            }
+        }
+        FreeLibrary(hDbg);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+// ---------------------------------------------------------------------
+// Multi-Monitor DPI Helper (Dynamic shcore.dll, Win8.1/10/11 safe)
+// ---------------------------------------------------------------------
+UINT GetDpiForMonitorSafe(HMONITOR hMon) {
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    HMODULE hShcore = LoadLibraryW(L"shcore.dll");
+    if (hShcore) {
+        auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(hShcore, "GetDpiForMonitor"));
+        UINT dx = 96, dy = 96;
+        if (fn && SUCCEEDED(fn(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx >= 96) {
+            FreeLibrary(hShcore);
+            return dx;
+        }
+        FreeLibrary(hShcore);
+    }
+    return GetDpiForSystem();
+}
+
+void ApplyWindowTheme(HWND hwnd, bool dark) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    BOOL use_dark = dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &use_dark, sizeof(use_dark));
+
+    COLORREF cap = dark ? RGB(17, 17, 17) : RGB(255, 255, 255);
+    COLORREF txt = dark ? RGB(237, 237, 237) : RGB(23, 23, 23);
+    COLORREF bdr = dark ? RGB(38, 38, 38) : RGB(234, 234, 234);
+    DWORD corner = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(hwnd, 35, &cap, sizeof(cap));
+    DwmSetWindowAttribute(hwnd, 36, &txt, sizeof(txt));
+    DwmSetWindowAttribute(hwnd, 34, &bdr, sizeof(bdr));
+    DwmSetWindowAttribute(hwnd, 33, &corner, sizeof(corner));
+}
+
+// ---------------------------------------------------------------------
+// Procedural Anti-Aliased Geist Monochrome Status Icon
 // ---------------------------------------------------------------------
 HICON CreateStatusIcon(COLORREF dot_rgb, bool app_badge) {
     constexpr int S = 32;
@@ -95,25 +167,20 @@ HICON CreateStatusIcon(COLORREF dot_rgb, bool app_badge) {
     for (int y = 0; y < S; ++y) {
         for (int x = 0; x < S; ++x) {
             if (app_badge) {
-                // Rounded dark square #171717 with crisp white Geist triangle inside
                 double rx = std::abs(x - cx) - 10.0;
                 double ry = std::abs(y - cy) - 10.0;
                 double d = std::hypot(std::max(rx, 0.0), std::max(ry, 0.0)) + std::min(std::max(rx, ry), 0.0) - 5.0;
                 if (d < 0.7) {
                     double alpha = std::clamp(0.7 - d, 0.0, 1.0);
                     int a = static_cast<int>(alpha * 255.0);
-                    // Minimal triangle stroke check
                     double tx = (x - cx) / 8.5;
                     double ty = (y - (cy + 1.0)) / 8.5;
                     bool in_outer = (ty <= 0.65 && ty >= -0.85 && std::abs(tx) <= (ty + 0.85) * 0.62);
                     bool in_inner = (ty <= 0.40 && ty >= -0.42 && std::abs(tx) <= (ty + 0.42) * 0.62);
-                    int r = (in_outer && !in_inner) ? 255 : 23;
-                    int g = (in_outer && !in_inner) ? 255 : 23;
-                    int b = (in_outer && !in_inner) ? 255 : 23;
-                    px[y * S + x] = (static_cast<unsigned int>(a) << 24) | (r << 16) | (g << 8) | b;
+                    int v = (in_outer && !in_inner) ? 255 : 23;
+                    px[y * S + x] = (static_cast<unsigned int>(a) << 24) | (v << 16) | (v << 8) | v;
                 }
             } else {
-                // Clean #171717 circular badge + pure semantic status dot (no gradients)
                 double dist = std::hypot(x - cx, y - cy);
                 if (dist < 14.5) {
                     double outer_a = std::clamp(14.5 - dist, 0.0, 1.0);
@@ -175,12 +242,19 @@ bool EnsureTrayIconAdded() {
 }
 
 void HideTrayIconToBackground() {
+    int ans = MessageBoxW(
+        g_hSettingsWnd,
+        L"隐藏托盘图标后，BistuLink 仍会在后台静默守护校园网。\n\n需要修改配置或退出时，只需再次双击运行 BistuLink.exe 即可立即唤回托盘图标和设置窗口。\n\n确认隐藏托盘图标吗？",
+        L"BistuLink · 隐藏托盘图标",
+        MB_ICONINFORMATION | MB_OKCANCEL | MB_DEFBUTTON2);
+    if (ans != IDOK) return;
+
     g_tray_hidden = true;
     if (g_tray_added) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         g_tray_added = false;
     }
-    WriteLog("用户已隐藏任务栏托盘图标（后台守护继续运行，再次双击 BistuLink.exe 可唤回）。");
+    WriteLog("用户已确认隐藏任务栏托盘图标（后台守护继续运行，再次双击 BistuLink.exe 可唤回）。");
 }
 
 void UpdateTrayIconAndTip(const RuntimeSnapshot& snap) {
@@ -213,7 +287,35 @@ void PushStateToWebView() {
         cfg_copy = g_cfg;
     }
     RuntimeSnapshot snap = GetCurrentSnapshot();
-    g_webview->PostJson(BuildUiStateJson(cfg_copy, snap));
+    g_webview->PostJson(BuildUiStateJson(cfg_copy, snap, g_dark_mode));
+}
+
+void TriggerManualLogout(bool from_ui) {
+    int ans = MessageBoxW(
+        g_hSettingsWnd,
+        L"确认向校园网网关发送注销下线请求吗？\n\n注销后当前设备将断开校园网外网连接（适用于多设备切换账号或顶号场景）。",
+        L"BistuLink · 注销下线确认",
+        MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2);
+    if (ans != IDYES) {
+        if (from_ui) {
+            PostJsonToUiThread("{\"type\":\"logoutResult\",\"ok\":false,\"cancelled\":true,\"message\":\"已取消注销。\"}");
+        }
+        return;
+    }
+
+    Config cfg_copy;
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mutex);
+        cfg_copy = g_cfg;
+    }
+    EnqueueUiWorkerTask([cfg_copy, from_ui]() {
+        ActionResult ar = LogoutOnce(cfg_copy);
+        if (from_ui) {
+            std::string resp = std::string("{\"type\":\"logoutResult\",\"ok\":") + (ar.ok ? "true" : "false") +
+                               ",\"message\":\"" + JsonEscape(ar.message) + "\"}";
+            PostJsonToUiThread(resp);
+        }
+    });
 }
 
 void HandleUiMessage(const std::string& json_utf8) {
@@ -229,6 +331,41 @@ void HandleUiMessage(const std::string& json_utf8) {
     if (type == "checkNow") {
         bool force = (GetJsonVal(kv, "force") == "true");
         RequestDaemonCheckNow(force);
+        return;
+    }
+
+    if (type == "resumeAuth") {
+        ClearAuthPause();
+        RequestDaemonCheckNow(true);
+        return;
+    }
+
+    if (type == "logout") {
+        TriggerManualLogout(true);
+        return;
+    }
+
+    if (type == "trustPortal") {
+        std::string host = GetJsonVal(kv, "host", "");
+        if (host.empty()) return;
+        Config next_cfg;
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mutex);
+            if (std::find(g_cfg.trusted_portal_hosts.begin(), g_cfg.trusted_portal_hosts.end(), host) ==
+                g_cfg.trusted_portal_hosts.end()) {
+                g_cfg.trusted_portal_hosts.push_back(host);
+            }
+            next_cfg = g_cfg;
+        }
+        std::string err;
+        if (SaveConfig(next_cfg, err)) {
+            WriteLog("用户已将门户主机 " + host + " 加入可信白名单。");
+            UpdateDaemonConfig(next_cfg, true);
+            RequestDaemonCheckNow(true);
+            PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":true,\"message\":\"已信任 " + JsonEscape(host) + "，正在重新连接…\"}");
+        } else {
+            PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":false,\"message\":\"" + JsonEscape(err) + "\"}");
+        }
         return;
     }
 
@@ -260,13 +397,16 @@ void HandleUiMessage(const std::string& json_utf8) {
     if (type == "probe") {
         std::string url = GetJsonVal(kv, "portalUrl", "http://lan.bistu.edu.cn/");
         int port = std::atoi(GetJsonVal(kv, "port", "801").c_str());
-        std::thread([url, port]() {
+        uint64_t seq = g_probe_seq.fetch_add(1) + 1;
+        EnqueueUiWorkerTask([url, port, seq]() {
+            if (g_probe_seq.load() != seq) return;
             ProbeResult pr = ProbePortal(url, port > 0 ? port : 801, 80);
+            if (g_probe_seq.load() != seq) return;
             std::string resp = std::string("{\"type\":\"probeResult\",\"ok\":") + (pr.ok ? "true" : "false") +
                                ",\"detectedPort\":" + std::to_string(pr.detected_port) +
                                ",\"message\":\"" + JsonEscape(pr.message) + "\"}";
             PostJsonToUiThread(resp);
-        }).detach();
+        });
         return;
     }
 
@@ -279,7 +419,10 @@ void HandleUiMessage(const std::string& json_utf8) {
         next_cfg.preset = GetJsonVal(kv, "preset", "bistu");
         next_cfg.username = GetJsonVal(kv, "username", next_cfg.username);
         std::string new_pwd = GetJsonVal(kv, "password", "");
-        if (!new_pwd.empty()) next_cfg.password = new_pwd;
+        if (!new_pwd.empty()) {
+            next_cfg.password = new_pwd;
+            SecureZeroMemory(&new_pwd[0], new_pwd.size());
+        }
         next_cfg.service = GetJsonVal(kv, "service", "1");
         next_cfg.suffix = GetJsonVal(kv, "suffix", "");
         next_cfg.portal_url = GetJsonVal(kv, "portalUrl", "http://lan.bistu.edu.cn/");
@@ -305,17 +448,19 @@ void HandleUiMessage(const std::string& json_utf8) {
             std::lock_guard<std::mutex> lk(g_cfg_mutex);
             g_cfg = next_cfg;
         }
-        UpdateDaemonConfig(next_cfg);
+        UpdateDaemonConfig(next_cfg, true);
 
-        // 后台线程执行一次直连校验/认证（若已在线直接提示无需重登，绝不断网）
-        std::thread([next_cfg]() {
+        // 走受控串行 Worker 执行一次直连校验/认证（绝不 detach，且不与守护线程竞态打网关）
+        EnqueueUiWorkerTask([next_cfg]() {
             ActionResult ar = CheckOrConnectOnce(next_cfg, false);
             std::string msg = ar.ok ? ("已保存 · " + ar.message) : ("配置已保存，但" + ar.message);
             std::string resp = std::string("{\"type\":\"saveResult\",\"ok\":") + (ar.ok ? "true" : "false") +
                                ",\"message\":\"" + JsonEscape(msg) + "\"}";
             PostJsonToUiThread(resp);
-            RequestDaemonCheckNow(false);
-        }).detach();
+            if (g_hHiddenWnd && IsWindow(g_hHiddenWnd)) {
+                PostMessageW(g_hHiddenWnd, WM_APP_STATE_PUSH, 0, 0);
+            }
+        });
         return;
     }
 }
@@ -331,6 +476,15 @@ void CloseSettingsWindowAndReleaseWebView() {
     }
 }
 
+void PromptInstallWebView2(const std::string& detail_err) {
+    std::wstring msg = Utf8ToWide(detail_err +
+        "\n\n后台校园网守护已在右下角托盘正常运行。\n点击「是」将打开微软官方 Edge WebView2 运行时下载页面，安装后即可打开设置界面。");
+    int ans = MessageBoxW(g_hSettingsWnd, msg.c_str(), L"BistuLink · 缺少 WebView2 运行时", MB_ICONWARNING | MB_YESNO);
+    if (ans == IDYES) {
+        ShellExecuteW(nullptr, L"open", kWebView2Download, nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
 void OpenOrFocusSettingsWindow() {
     if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {
         ShowWindow(g_hSettingsWnd, SW_RESTORE);
@@ -339,14 +493,22 @@ void OpenOrFocusSettingsWindow() {
         return;
     }
 
-    // 按当前主屏 DPI 计算舒适窗口尺寸（逻辑 448×668，一屏装下无裁切）
-    UINT dpi = GetDpiForSystem();
-    auto sc = [&](int px) { return MulDiv(px, static_cast<int>(dpi), 96); };
-    int w = sc(456);
-    int h = sc(686);
+    g_dark_mode = IsSystemDarkMode();
 
+    // 多屏异分 DPI 精准定位：取当前鼠标所在屏幕的工作区与真实 DPI
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR hMon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
     RECT wa{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    if (GetMonitorInfoW(hMon, &mi)) wa = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+
+    UINT dpi = GetDpiForMonitorSafe(hMon);
+    auto sc = [&](int px) { return MulDiv(px, static_cast<int>(dpi), 96); };
+    int w = sc(458);
+    int h = sc(694);
     int max_h = (wa.bottom - wa.top) - sc(40);
     if (h > max_h) h = max_h;
     int x = wa.left + ((wa.right - wa.left) - w) / 2;
@@ -358,16 +520,7 @@ void OpenOrFocusSettingsWindow() {
         x, y, w, h, nullptr, nullptr, g_hInst, nullptr);
     if (!g_hSettingsWnd) return;
 
-    // Win11 纯白标题栏与圆角匹配 #14 Geist 零渐变设计语言
-    COLORREF cap = RGB(255, 255, 255);
-    COLORREF txt = RGB(23, 23, 23);
-    COLORREF bdr = RGB(234, 234, 234);
-    DWORD corner = 2; // DWMWCP_ROUND
-    DwmSetWindowAttribute(g_hSettingsWnd, 35, &cap, sizeof(cap));
-    DwmSetWindowAttribute(g_hSettingsWnd, 36, &txt, sizeof(txt));
-    DwmSetWindowAttribute(g_hSettingsWnd, 34, &bdr, sizeof(bdr));
-    DwmSetWindowAttribute(g_hSettingsWnd, 33, &corner, sizeof(corner));
-
+    ApplyWindowTheme(g_hSettingsWnd, g_dark_mode);
     SendMessageW(g_hSettingsWnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(g_icon_app));
     SendMessageW(g_hSettingsWnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(g_icon_app));
 
@@ -383,17 +536,13 @@ void OpenOrFocusSettingsWindow() {
         g_hSettingsWnd,
         cache_dir,
         LoadEmbeddedHtml(),
+        g_dark_mode,
         [](const std::string& json) { HandleUiMessage(json); },
         [](bool ok, const std::string& err) {
-            if (!ok) {
-                std::wstring msg = Utf8ToWide(err + "\n\n请安装微软官方 Edge WebView2 运行时，或直接编辑 %AppData%\\BistuLink\\config.json。");
-                MessageBoxW(g_hSettingsWnd, msg.c_str(), L"BistuLink 提示", MB_ICONWARNING | MB_OK);
-            }
+            if (!ok) PromptInstallWebView2(err);
         });
     if (!started) {
-        MessageBoxW(g_hSettingsWnd,
-                    L"无法启动 WebView2 设置界面，请确认系统已安装 Microsoft Edge WebView2 Runtime。\n后台校园网守护仍在右下角托盘正常运行。",
-                    L"BistuLink 提示", MB_ICONWARNING | MB_OK);
+        PromptInstallWebView2("无法启动 WebView2 设置界面。");
     }
 }
 
@@ -411,6 +560,7 @@ void ShowTrayContextMenu() {
     SetMenuDefaultItem(menu, IDM_OPEN_UI, FALSE);
     AppendMenuW(menu, MF_STRING, IDM_CHECK_NOW, L"立即检测 / 连接");
     AppendMenuW(menu, MF_STRING, IDM_FORCE_LOGIN, L"强制重新认证");
+    AppendMenuW(menu, MF_STRING, IDM_LOGOUT, L"注销校园网下线");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_START, L"开机自动启动");
     AppendMenuW(menu, MF_STRING, IDM_EXPORT_DIAG, L"导出脱敏诊断（复制剪贴板）");
@@ -434,6 +584,9 @@ void ShowTrayContextMenu() {
             break;
         case IDM_FORCE_LOGIN:
             RequestDaemonCheckNow(true);
+            break;
+        case IDM_LOGOUT:
+            TriggerManualLogout(false);
             break;
         case IDM_AUTO_START: {
             bool next = !IsAutoStartEnabled();
@@ -473,9 +626,43 @@ void ShowTrayContextMenu() {
 
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_ERASEBKGND: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            HBRUSH br = CreateSolidBrush(g_dark_mode ? RGB(10, 10, 10) : RGB(250, 250, 250));
+            FillRect(hdc, &rc, br);
+            DeleteObject(br);
+            return 1;
+        }
         case WM_SIZE:
             if (g_webview) g_webview->ResizeToParent();
             return 0;
+        case WM_DPICHANGED: {
+            const auto* suggested = reinterpret_cast<const RECT*>(lp);
+            if (suggested) {
+                SetWindowPos(hwnd, nullptr,
+                             suggested->left, suggested->top,
+                             suggested->right - suggested->left,
+                             suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if (g_webview) g_webview->ResizeToParent();
+            return 0;
+        }
+        case WM_SETTINGCHANGE: {
+            if (lp && wcscmp(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet") == 0) {
+                bool next_dark = IsSystemDarkMode();
+                if (next_dark != g_dark_mode) {
+                    g_dark_mode = next_dark;
+                    ApplyWindowTheme(hwnd, g_dark_mode);
+                    if (g_webview) g_webview->SetDarkMode(g_dark_mode);
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    PushStateToWebView();
+                }
+            }
+            return 0;
+        }
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
             UINT dpi = GetDpiForWindow(hwnd);
@@ -484,7 +671,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CLOSE:
-            // 关闭窗口立即彻底销毁 WebView2，恢复 ~3MB 纯原生托盘常驻！
+            // 关闭窗口立即彻底销毁 WebView2，恢复 ~3MB 纯原生托盘常驻
             CloseSettingsWindowAndReleaseWebView();
             return 0;
         case WM_DESTROY:
@@ -501,13 +688,30 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_wm_taskbar_created != 0 && msg == g_wm_taskbar_created) {
-        // Explorer 重启或开机任务栏晚就绪时自动重建托盘图标
         g_tray_added = false;
         EnsureTrayIconAdded();
         UpdateTrayIconAndTip(GetCurrentSnapshot());
         return 0;
     }
     switch (msg) {
+        case WM_POWERBROADCAST:
+            if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                NotifySystemResume();
+            }
+            return TRUE;
+        case WM_SETTINGCHANGE:
+            if (lp && wcscmp(reinterpret_cast<LPCWSTR>(lp), L"ImmersiveColorSet") == 0) {
+                bool next_dark = IsSystemDarkMode();
+                if (next_dark != g_dark_mode) {
+                    g_dark_mode = next_dark;
+                    if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {
+                        ApplyWindowTheme(g_hSettingsWnd, g_dark_mode);
+                        if (g_webview) g_webview->SetDarkMode(g_dark_mode);
+                        PushStateToWebView();
+                    }
+                }
+            }
+            return 0;
         case WM_APP_TRAY:
             if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
                 OpenOrFocusSettingsWindow();
@@ -558,6 +762,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
     InitCorePaths();
+    SetUnhandledExceptionFilter(OnUnhandledCrash);
 
     bool start_minimized = false;
     int argc = 0;
@@ -568,7 +773,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
     if (argv) LocalFree(argv);
 
-    // 单实例控制：若已在运行，直接唤醒已有实例的设置窗并退出
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\BistuLinkSingleInstanceMutex");
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(hMutex);
@@ -581,6 +785,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
+    g_dark_mode = IsSystemDarkMode();
     g_icon_online  = CreateStatusIcon(RGB(0, 166, 86), false);
     g_icon_warn    = CreateStatusIcon(RGB(217, 119, 6), false);
     g_icon_offline = CreateStatusIcon(RGB(229, 72, 77), false);
@@ -599,7 +804,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc_set.lpfnWndProc = SettingsWndProc;
     wc_set.hInstance = hInst;
     wc_set.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc_set.hbrBackground = CreateSolidBrush(RGB(250, 250, 250));
+    wc_set.hbrBackground = nullptr; // 由 WM_ERASEBKGND 按深浅色实时绘制
     wc_set.hIcon = g_icon_app;
     wc_set.hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
                                                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
@@ -608,7 +813,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
 
-    // 使用不可见顶层窗口（而非 HWND_MESSAGE），确保能收到 TaskbarCreated 广播重建托盘图标
+    // 不可见顶层窗口：可接收 TaskbarCreated 广播、WM_POWERBROADCAST 休眠唤醒与 WM_SETTINGCHANGE
     g_hHiddenWnd = CreateWindowExW(0, kHiddenClass, L"BistuLinkTray", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
 
     g_nid.cbSize = sizeof(g_nid);
@@ -625,7 +830,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         LoadConfig(g_cfg);
     }
 
-    WriteLog("BistuLink v1.0.4 启动（物理口 IP_UNICAST_IF 直通 + NCSI 302 捕获 + HTTPS 强校验 + Geist 界面）。");
+    WriteLog("BistuLink v" BISTULINK_VERSION_STR " 启动（物理口 UDP DNS + IP_UNICAST_IF + Schannel TLS + 302 信任边界 + Geist 深浅色界面）。");
 
     StartDaemon(g_cfg, [](const RuntimeSnapshot&) {
         if (g_hHiddenWnd && IsWindow(g_hHiddenWnd)) {
@@ -633,7 +838,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
     });
 
-    // 非静默自启模式，或首次运行尚未配置账号密码时，自动打开设置窗
     if (!start_minimized || !g_cfg.has_saved_config) {
         OpenOrFocusSettingsWindow();
     }

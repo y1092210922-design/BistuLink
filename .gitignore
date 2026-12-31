@@ -1,5 +1,6 @@
 # Build artifacts
 obj/
+obj_test/
 dist/
 *.obj
 *.res

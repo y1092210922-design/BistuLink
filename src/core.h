@@ -7,11 +7,68 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#define BISTULINK_VERSION_STR "1.1.0"
+#define BISTULINK_VERSION_WSTR L"1.1.0"
+
 namespace bistulink {
+
+// 析构/覆盖时自动 SecureZeroMemory 清零的内存敏感字符串容器
+class SecureString {
+public:
+    SecureString() = default;
+    explicit SecureString(const std::string& s) : data_(s) {}
+    explicit SecureString(std::string&& s) : data_(std::move(s)) {}
+    SecureString(const SecureString& other) : data_(other.data_) {}
+    SecureString(SecureString&& other) noexcept : data_(std::move(other.data_)) {
+        other.Clear();
+    }
+    ~SecureString() { Clear(); }
+
+    SecureString& operator=(const SecureString& other) {
+        if (this != &other) {
+            Clear();
+            data_ = other.data_;
+        }
+        return *this;
+    }
+
+    SecureString& operator=(SecureString&& other) noexcept {
+        if (this != &other) {
+            Clear();
+            data_ = std::move(other.data_);
+            other.Clear();
+        }
+        return *this;
+    }
+
+    SecureString& operator=(const std::string& s) {
+        Clear();
+        data_ = s;
+        return *this;
+    }
+
+    void Clear() {
+        if (!data_.empty()) {
+            SecureZeroMemory(&data_[0], data_.size());
+            data_.clear();
+        }
+        data_.shrink_to_fit();
+    }
+
+    const std::string& str() const { return data_; }
+    const char* c_str() const { return data_.c_str(); }
+    bool empty() const { return data_.empty(); }
+    size_t size() const { return data_.size(); }
+
+private:
+    std::string data_;
+};
 
 enum class ConnState {
     Online = 0,
@@ -22,9 +79,9 @@ enum class ConnState {
 struct Config {
     std::string preset = "bistu";
     std::string username;
-    std::string service = "1";         // "1"=校园用户, "2"=@dx, "3"=@lt, "custom"
+    std::string service = "1";         // "1"=校园用户, "2"=@dx, "3"=@lt, "4"=@cmcc
     std::string suffix;
-    std::string password;              // in-memory plaintext (never written to disk in plain)
+    SecureString password;             // 内存加密清零保护，磁盘绝不存明文
     std::string portal_url = "http://lan.bistu.edu.cn/";
     std::string auth_host;
     int port = 801;
@@ -34,6 +91,7 @@ struct Config {
     std::string check_url_204 = "http://connect.rom.miui.com/generate_204";
     std::string check_url = "http://www.msftconnecttest.com/connecttest.txt";
     std::string check_text = "Microsoft Connect Test";
+    std::vector<std::string> trusted_portal_hosts;
     int interval_sec = 30;
     int retry_max = 5;
     bool auto_reconnect = true;
@@ -53,7 +111,17 @@ struct NetIdentity {
     std::string mac;
     std::string adapter_name;
     std::string adapter_desc;
+    std::vector<std::string> dns_servers;
     std::string fingerprint;
+};
+
+struct NcsiProbeResult {
+    bool passed = false;
+    bool hijacked = false;
+    bool trusted_portal = false;
+    std::string portal_url;
+    std::string portal_host;
+    std::string reason;
 };
 
 struct RuntimeSnapshot {
@@ -65,6 +133,10 @@ struct RuntimeSnapshot {
     bool portal_online = false;
     std::string portal_ip;
     bool auto_start_enabled = false;
+    bool auth_paused = false;
+    std::string auth_pause_reason;
+    std::string untrusted_portal_host;
+    std::string untrusted_portal_url;
 };
 
 struct ProbeResult {
@@ -79,6 +151,10 @@ struct ProbeResult {
 
 struct ActionResult {
     bool ok = false;
+    bool deterministic_auth_error = false;
+    bool untrusted_portal = false;
+    std::string untrusted_host;
+    std::string untrusted_url;
     std::string message;
 };
 
@@ -87,13 +163,27 @@ void InitCorePaths();
 std::wstring GetDataDir();
 std::wstring GetLogPath();
 std::wstring GetExePath();
+bool IsSystemDarkMode();
 
-// UTF-8 / Wide / JSON helpers
+// UTF-8 / Wide / JSON / Pure testable helpers
 std::wstring Utf8ToWide(const std::string& s);
 std::string WideToUtf8(const std::wstring& w);
 std::string JsonEscape(const std::string& s);
 bool ParseFlatJson(const std::string& text, std::vector<std::pair<std::string, std::string>>& out_pairs);
+std::vector<std::string> ParseJsonStringArray(const std::string& json_array);
 std::string GetJsonVal(const std::vector<std::pair<std::string, std::string>>& pairs, const std::string& key, const std::string& def = "");
+std::string DecodeChunkedBody(const std::string& body);
+bool IsRealLanOrPublicIp(const std::string& ip);
+bool IsValidPhysicalClientIp(const std::string& ip);
+std::string ExtractRootDomain(const std::string& host);
+bool IsTrustedDynamicPortalHost(const std::string& candidate_host, const Config& cfg);
+bool HasDrComPortalFingerprint(const std::string& html);
+bool IsDeterministicAuthFailure(const std::string& msg, const std::string& raw_html);
+std::string MaskUsername(const std::string& u);
+std::string MaskMac(const std::string& mac);
+std::string SanitizeLogLineForExport(const std::string& line, const std::string& username);
+std::vector<uint8_t> BuildDnsQueryPacket(const std::string& host, uint16_t tx_id);
+bool ParseDnsARecordResponse(const uint8_t* data, size_t len, uint16_t expected_tx_id, std::string& out_ip);
 
 // Logging
 void WriteLog(const std::string& msg, const char* level = "INFO");
@@ -107,20 +197,25 @@ bool SetAutoStartEnabled(bool enable, std::string& err_msg);
 
 // Network & Campus Auth Engine
 NetIdentity GetActiveCampusIdentity();
-bool TestOnline(const Config& cfg, int t1_ms = 3500, int t2_ms = 4500, std::string* out_reason = nullptr);
+bool TestOnline(const Config& cfg, int t1_ms = 3500, int t2_ms = 4500,
+                std::string* out_reason = nullptr, NcsiProbeResult* out_ncsi = nullptr);
 ProbeResult ProbePortal(const std::string& portal_url, int default_port = 801, int fallback_port = 80);
-ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login);
+ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiProbeResult* reused_ncsi = nullptr);
+ActionResult LogoutOnce(const Config& cfg);
 ActionResult ExportMaskedDiagnosis(const Config& cfg, const RuntimeSnapshot& snap, std::string& out_report_path);
 
-// Background Kernel-Event Daemon (Zero WMI, Zero Busy-Wait)
+// Background Kernel-Event Daemon & Controlled UI Worker (Zero detach, Zero busy-wait)
 using StateCallback = std::function<void(const RuntimeSnapshot&)>;
 void StartDaemon(const Config& initial_cfg, StateCallback on_state);
-void UpdateDaemonConfig(const Config& cfg);
+void UpdateDaemonConfig(const Config& cfg, bool reset_auth_pause = true);
 void RequestDaemonCheckNow(bool force_login);
+void NotifySystemResume();
+void ClearAuthPause();
+void EnqueueUiWorkerTask(std::function<void()> task);
 void StopDaemon();
 RuntimeSnapshot GetCurrentSnapshot();
 
 // Build JSON payload for WebView2 UI
-std::string BuildUiStateJson(const Config& cfg, const RuntimeSnapshot& snap);
+std::string BuildUiStateJson(const Config& cfg, const RuntimeSnapshot& snap, bool dark_mode);
 
 } // namespace bistulink

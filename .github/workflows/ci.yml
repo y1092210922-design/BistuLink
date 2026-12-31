@@ -1,0 +1,45 @@
+name: Build & Test BistuLink
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch official WebView2 static SDK
+        run: python scripts/fetch_webview2_sdk.py
+
+      - name: Run C++ unit tests
+        shell: cmd
+        run: run_tests.bat
+
+      - name: Build hardened single-file BistuLink.exe
+        shell: cmd
+        run: build.bat
+
+      - name: Print binary size and SHA-256
+        shell: pwsh
+        run: |
+          $f = Get-Item "dist\BistuLink.exe"
+          $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash
+          Write-Host "Size: $($f.Length) bytes ($([math]::Round($f.Length / 1KB, 1)) KB)"
+          Write-Host "SHA-256: $hash"
+
+      - name: Upload BistuLink.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BistuLink-win-x64
+          path: dist/BistuLink.exe
