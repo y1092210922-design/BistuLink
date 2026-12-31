@@ -439,6 +439,192 @@ std::string BuildHostHeader(const std::string& host, const std::string& scheme, 
     return is_def ? host : (host + ":" + std::to_string(port));
 }
 
+// 商业级绕过 TUN 虚拟网卡：通过 IP_UNICAST_IF(htonl(ifIndex)) + bind(localIP) 强绑物理网卡出口
+bool BindSocketToPhysicalNic(SOCKET s, unsigned long if_index, const std::string& local_ip) {
+    bool ok = false;
+    if (if_index > 0) {
+        DWORD net_if = htonl(static_cast<DWORD>(if_index));
+        if (setsockopt(s, IPPROTO_IP, IP_UNICAST_IF,
+                       reinterpret_cast<const char*>(&net_if), sizeof(net_if)) == 0) {
+            ok = true;
+        }
+    }
+    if (!local_ip.empty()) {
+        sockaddr_in baddr{};
+        baddr.sin_family = AF_INET;
+        baddr.sin_port = 0;
+        if (inet_pton(AF_INET, local_ip.c_str(), &baddr.sin_addr) == 1) {
+            if (bind(s, reinterpret_cast<sockaddr*>(&baddr), sizeof(baddr)) == 0) {
+                ok = true;
+            }
+        }
+    }
+    return ok;
+}
+
+std::string DecodeChunkedBody(const std::string& body) {
+    std::string out;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t crlf = body.find("\r\n", pos);
+        if (crlf == std::string::npos) break;
+        std::string hex = body.substr(pos, crlf - pos);
+        size_t semi = hex.find(';');
+        if (semi != std::string::npos) hex = hex.substr(0, semi);
+        size_t chunk_sz = 0;
+        try {
+            chunk_sz = std::stoul(Trim(hex), nullptr, 16);
+        } catch (...) {
+            break;
+        }
+        pos = crlf + 2;
+        if (chunk_sz == 0) break;
+        if (pos + chunk_sz > body.size()) {
+            out.append(body.data() + pos, body.size() - pos);
+            break;
+        }
+        out.append(body.data() + pos, chunk_sz);
+        pos += chunk_sz;
+        if (pos + 2 <= body.size() && body[pos] == '\r' && body[pos + 1] == '\n') pos += 2;
+    }
+    return out;
+}
+
+// 原生 Winsock2 物理口直通 HTTP/1.1 请求（专为 NCSI 探针与 Dr.COM 门户认证绕过 TUN 虚拟网卡设计）
+HttpResult InvokeBoundHttp(const std::string& url,
+                           unsigned long if_index,
+                           const std::string& local_ip,
+                           const std::string& method,
+                           const std::string& body,
+                           const std::string& content_type,
+                           const std::string& referer,
+                           const std::string& host_header,
+                           int timeout_ms) {
+    HttpResult res;
+    ParsedUrl pu = ParseUrl(url);
+    if (!pu.valid || pu.is_https) { res.error = "BoundHTTP only supports HTTP"; return res; }
+
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* addrs = nullptr;
+    std::string pstr = std::to_string(pu.port);
+    if (getaddrinfo(pu.host.c_str(), pstr.c_str(), &hints, &addrs) != 0 || !addrs) {
+        res.win_err = WSAGetLastError();
+        res.error = "DNS resolve failed";
+        return res;
+    }
+
+    SOCKET s = INVALID_SOCKET;
+    for (addrinfo* p = addrs; p != nullptr; p = p->ai_next) {
+        SOCKET cand = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (cand == INVALID_SOCKET) continue;
+        BindSocketToPhysicalNic(cand, if_index, local_ip);
+
+        u_long nb = 1;
+        ioctlsocket(cand, FIONBIO, &nb);
+        int rc = connect(cand, p->ai_addr, static_cast<int>(p->ai_addrlen));
+        bool connected = (rc == 0);
+        if (!connected && WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wfds{}, efds{};
+            FD_ZERO(&wfds); FD_SET(cand, &wfds);
+            FD_ZERO(&efds); FD_SET(cand, &efds);
+            timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+            if (select(0, nullptr, &wfds, &efds, &tv) > 0 && FD_ISSET(cand, &wfds)) {
+                int serr = 0, slen = sizeof(serr);
+                if (getsockopt(cand, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&serr), &slen) == 0 && serr == 0) {
+                    connected = true;
+                }
+            }
+        }
+        if (connected) {
+            nb = 0;
+            ioctlsocket(cand, FIONBIO, &nb);
+            DWORD to = static_cast<DWORD>(std::max(1000, timeout_ms));
+            setsockopt(cand, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+            setsockopt(cand, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+            s = cand;
+            break;
+        }
+        closesocket(cand);
+    }
+    freeaddrinfo(addrs);
+
+    if (s == INVALID_SOCKET) {
+        res.win_err = WSAGetLastError();
+        res.error = "BoundHTTP connect failed";
+        return res;
+    }
+
+    std::string effective_host = host_header.empty() ? BuildHostHeader(pu.host, "http", pu.port) : host_header;
+    std::ostringstream req;
+    req << method << " " << pu.path_query << " HTTP/1.1\r\n"
+        << "Host: " << effective_host << "\r\n"
+        << "User-Agent: BistuLink/1.0.4\r\n"
+        << "Accept: */*\r\n";
+    if (!referer.empty()) req << "Referer: " << referer << "\r\n";
+    if (!content_type.empty()) req << "Content-Type: " << content_type << "\r\n";
+    if (!body.empty()) req << "Content-Length: " << body.size() << "\r\n";
+    req << "Connection: close\r\n\r\n";
+    std::string req_str = req.str();
+    if (!body.empty()) req_str.append(body);
+
+    size_t sent = 0;
+    while (sent < req_str.size()) {
+        int n = send(s, req_str.data() + sent, static_cast<int>(req_str.size() - sent), 0);
+        if (n <= 0) {
+            res.win_err = WSAGetLastError();
+            res.error = "BoundHTTP send failed";
+            closesocket(s);
+            return res;
+        }
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string resp;
+    char buf[4096];
+    while (resp.size() < 2 * 1024 * 1024) {
+        int n = recv(s, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    closesocket(s);
+
+    size_t hdr_end = resp.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) {
+        res.error = "BoundHTTP malformed response";
+        return res;
+    }
+
+    std::string hdr_block = resp.substr(0, hdr_end);
+    std::string raw_body = resp.substr(hdr_end + 4);
+    bool is_chunked = false;
+
+    std::istringstream hs(hdr_block);
+    std::string line;
+    if (std::getline(hs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t sp1 = line.find(' ');
+        if (sp1 != std::string::npos) {
+            res.status = std::atoi(line.c_str() + sp1 + 1);
+        }
+    }
+    while (std::getline(hs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t col = line.find(':');
+        if (col == std::string::npos) continue;
+        std::string k = ToLowerAscii(Trim(line.substr(0, col)));
+        std::string v = Trim(line.substr(col + 1));
+        if (k == "content-type") res.content_type = v;
+        else if (k == "location") res.location = v;
+        else if (k == "transfer-encoding" && ContainsI(v, "chunked")) is_chunked = true;
+    }
+
+    if (is_chunked) raw_body = DecodeChunkedBody(raw_body);
+    res.raw = DecodeHttpBytes(raw_body, res.content_type);
+    return res;
+}
+
 HttpResult InvokeDirectHttp(const std::string& url,
                             const std::string& method = "GET",
                             const std::string& body = "",
@@ -451,7 +637,16 @@ HttpResult InvokeDirectHttp(const std::string& url,
     ParsedUrl pu = ParseUrl(url);
     if (!pu.valid) { res.error = "Invalid URL"; return res; }
 
-    HINTERNET hSession = WinHttpOpen(L"BistuLink/1.0.3", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    // 纯 HTTP 请求优先走原生 Winsock2 物理口直通（IP_UNICAST_IF），绕过 TUN 虚拟网卡死锁
+    if (!pu.is_https) {
+        NetIdentity nic = bistulink::GetActiveCampusIdentity();
+        if (nic.has_valid_ip && nic.if_index > 0) {
+            HttpResult br = InvokeBoundHttp(url, nic.if_index, nic.ip, method, body, content_type, referer, host_header, timeout_ms);
+            if (br.status > 0) return br;
+        }
+    }
+
+    HINTERNET hSession = WinHttpOpen(L"BistuLink/1.0.4", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) { res.error = "WinHttpOpen failed"; return res; }
     WinHttpSetTimeouts(hSession, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
@@ -646,10 +841,14 @@ bool TestTcpPort(const std::string& target, int port, int timeout_ms = 2000) {
     addrinfo* res = nullptr;
     std::string pstr = std::to_string(port);
     if (getaddrinfo(target.c_str(), pstr.c_str(), &hints, &res) != 0 || !res) return false;
+    NetIdentity nic = bistulink::GetActiveCampusIdentity();
     bool connected = false;
     for (addrinfo* p = res; p != nullptr && !connected; p = p->ai_next) {
         SOCKET s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (s == INVALID_SOCKET) continue;
+        if (nic.has_valid_ip && nic.if_index > 0) {
+            BindSocketToPhysicalNic(s, nic.if_index, nic.ip);
+        }
         u_long nb = 1;
         ioctlsocket(s, FIONBIO, &nb);
         int rc = connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen));
@@ -1115,7 +1314,11 @@ bool LoadConfig(Config& cfg) {
     cfg.auth_host = gs("AuthHost", "");
     cfg.port = gi("Port", 801);
     cfg.port_fallback = gi("PortFallback", 80);
-    cfg.check_https_url_1 = gs("CheckHttpsUrl1", "https://www.qq.com/");
+    cfg.check_https_url_1 = gs("CheckHttpsUrl1", "https://www.aliyun.com/");
+    if (cfg.check_https_url_1 == "https://www.qq.com/") {
+        // 自动迁移旧默认主探针，避开部分高校无线网对腾讯系的免流白名单
+        cfg.check_https_url_1 = "https://www.aliyun.com/";
+    }
     cfg.check_https_url_2 = gs("CheckHttpsUrl2", "https://www.baidu.com/");
     cfg.check_url_204 = gs("CheckUrl204", "http://connect.rom.miui.com/generate_204");
     cfg.check_url = gs("CheckUrl", "http://www.msftconnecttest.com/connecttest.txt");
@@ -1292,9 +1495,69 @@ static bool ProbeStrictHttps(const std::string& url, int timeout_ms, std::string
     return false;
 }
 
+struct NcsiProbeResult {
+    bool passed = false;
+    bool hijacked = false;
+    std::string portal_url;
+    std::string reason;
+};
+
+static std::string ExtractDynamicPortalBase(const std::string& candidate_url) {
+    if (candidate_url.empty()) return "";
+    ParsedUrl pu = ParseUrl(candidate_url);
+    if (!pu.valid || pu.host.empty()) return "";
+    std::string lh = ToLowerAscii(pu.host);
+    if (lh.find("msftconnecttest.com") != std::string::npos ||
+        lh.find("microsoft.com") != std::string::npos ||
+        lh.find("apple.com") != std::string::npos) {
+        return "";
+    }
+    return BuildEndpointUrl(pu.scheme, pu.host, pu.port, "/");
+}
+
+static NcsiProbeResult ProbeNcsiAndDiscoverPortal(const Config& cfg, int timeout_ms) {
+    NcsiProbeResult nr;
+    const std::string url = cfg.check_url.empty() ? "http://www.msftconnecttest.com/connecttest.txt" : cfg.check_url;
+    const std::string expected = cfg.check_text.empty() ? "Microsoft Connect Test" : cfg.check_text;
+
+    HttpResult r = InvokeDirectHttp(url, "GET", "", "", "", "", timeout_ms, true);
+    if (r.status == 200) {
+        std::string body = Trim(r.raw);
+        if (body == expected) {
+            nr.passed = true;
+            return nr;
+        }
+        // 部分校园网直接返回 200 HTML 跳转脚本而非 302
+        nr.hijacked = true;
+        std::string cand = ExtractUrlWithToken(r.raw, "wlanuserip");
+        if (cand.empty()) cand = ExtractUrlWithToken(r.raw, "eportal");
+        if (cand.empty()) cand = ExtractUrlWithToken(r.raw, "bistu.edu.cn");
+        nr.portal_url = ExtractDynamicPortalBase(cand);
+        nr.reason = "NCSI 返回非预期正文（检测到校园网门户劫持）";
+        return nr;
+    }
+    if (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) {
+        nr.hijacked = true;
+        nr.portal_url = ExtractDynamicPortalBase(r.location);
+        nr.reason = nr.portal_url.empty()
+            ? ("NCSI 收到 HTTP " + std::to_string(r.status) + " 劫持跳转")
+            : ("NCSI 捕获 302 门户跳转 → " + nr.portal_url);
+        return nr;
+    }
+    return nr;
+}
+
 bool TestOnline(const Config& cfg, int t1_ms, int t2_ms, std::string* out_reason) {
+    // 1. 物理口直通 NCSI 22字节精确探针：瞬间捕获 302 门户劫持，彻底避开腾讯白名单与 TUN 死锁
+    NcsiProbeResult ncsi = ProbeNcsiAndDiscoverPortal(cfg, std::min(t1_ms, 2800));
+    if (ncsi.hijacked) {
+        if (out_reason) *out_reason = ncsi.reason;
+        return false;
+    }
+
+    // 2. 严格 HTTPS 证书链复核（默认 aliyun.com + baidu.com），防范伪造 NCSI 响应与 HTTPS MITM 劫持
     std::string err1, err2;
-    const std::string u1 = cfg.check_https_url_1.empty() ? "https://www.qq.com/" : cfg.check_https_url_1;
+    const std::string u1 = cfg.check_https_url_1.empty() ? "https://www.aliyun.com/" : cfg.check_https_url_1;
     const std::string u2 = cfg.check_https_url_2.empty() ? "https://www.baidu.com/" : cfg.check_https_url_2;
 
     if (ProbeStrictHttps(u1, t1_ms, err1)) {
@@ -1386,14 +1649,27 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login) {
         return ar;
     }
 
-    PortalState st = GetPortalState(cfg);
+    // 动态门户纠错：通过物理口 NCSI 捕获真实 302 门户（如无线 wlan.bistu.edu.cn / 有线 lan.bistu.edu.cn）
+    Config eff_cfg = cfg;
+    NcsiProbeResult dyn = ProbeNcsiAndDiscoverPortal(cfg, 2500);
+    if (!dyn.portal_url.empty()) {
+        ParsedUrl cur_pu = ParseUrl(cfg.portal_url);
+        ParsedUrl dyn_pu = ParseUrl(dyn.portal_url);
+        if (dyn_pu.valid && ToLowerAscii(dyn_pu.host) != ToLowerAscii(cur_pu.host)) {
+            WriteLog("动态捕获当前出口认证门户: " + dyn.portal_url + "（自动替代默认 " + cfg.portal_url + "）");
+            eff_cfg.portal_url = dyn.portal_url;
+            eff_cfg.auth_host = dyn_pu.host;
+        }
+    }
+
+    PortalState st = GetPortalState(eff_cfg);
     if (st.online && !force_login) {
-        WriteLog("HTTPS 直连校验未通过（" + (probe_err.empty() ? "外网不可达" : probe_err) +
+        WriteLog("外网直连校验未通过（" + (probe_err.empty() ? "外网不可达" : probe_err) +
                  "），但门户页仍显示已登录（疑似网关劫持或会话残留），强制为 " +
                  nic.adapter_name + " (" + nic.ip + ") 重新提交认证。", "WARN");
     }
 
-    AuthServer auth = ResolveAuthServer(cfg, st.portal_text);
+    AuthServer auth = ResolveAuthServer(eff_cfg, st.portal_text);
     if (auth.connect_host.empty() || !auth.reachable) {
         ar.ok = false;
         ar.message = "校园网认证服务器当前不可达（可能未连校园网）。";
@@ -1499,7 +1775,7 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login) {
 ActionResult ExportMaskedDiagnosis(const Config& cfg, const RuntimeSnapshot& snap, std::string& out_report_path) {
     ActionResult ar;
     std::ostringstream oss;
-    oss << "=== BistuLink 脱敏诊断报告 (v1.0.3) ===\r\n"
+    oss << "=== BistuLink 脱敏诊断报告 (v1.0.4) ===\r\n"
         << "Preset: " << cfg.preset << "\r\n"
         << "Account(Masked): " << MaskUsername(cfg.username) << " | Service: " << cfg.service
         << " | Suffix: " << cfg.suffix << " | PasswordLen: " << cfg.password.size() << "\r\n"

@@ -29,7 +29,7 @@ struct Config {
     std::string auth_host;
     int port = 801;
     int port_fallback = 80;
-    std::string check_https_url_1 = "https://www.qq.com/";
+    std::string check_https_url_1 = "https://www.aliyun.com/";
     std::string check_https_url_2 = "https://www.baidu.com/";
     std::string check_url_204 = "http://connect.rom.miui.com/generate_204";
     std::string check_url = "http://www.msftconnecttest.com/connecttest.txt";
