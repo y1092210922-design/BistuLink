@@ -64,6 +64,17 @@ extern std::wstring g_log_path;
 extern std::wstring g_log_old_path;
 extern std::wstring g_cache_path;
 extern std::mutex g_auth_mutex;
+extern std::atomic<bool> g_shutdown_requested;
+
+// Interruptible shutdown-aware sleep & test hooks
+void ResetShutdownFlag();
+void SignalShutdownFlag();
+bool InterruptibleSleepMs(DWORD ms);
+void SetLoopbackTestMode(bool enable);
+bool IsLoopbackTestMode();
+void SetActivePortalHostForRouting(const std::string& host);
+void ResetHostCacheForTest();
+void SetCorePathsForTest(const std::wstring& data_dir);
 
 // Common string / encoding / file / DPAPI helpers (common.cpp)
 std::string CodePageToUtf8(const std::string& bytes, UINT cp);
@@ -76,7 +87,7 @@ std::string UrlEncode(const std::string& s);
 std::string DecodeHttpBytes(const std::string& bytes, const std::string& content_type);
 std::string FormatResponsePreview(const std::string& text, size_t max_len = 160);
 bool ReadFileBytes(const std::wstring& path, std::string& out);
-bool WriteFileUtf8(const std::wstring& path, const std::string& content);
+bool WriteFileUtf8(const std::wstring& path, const std::string& content, bool flush_to_disk = false);
 bool WriteFileAtomicUtf8(const std::wstring& path, const std::string& content);
 bool ParseJsonpObject(const std::string& text, std::map<std::string, std::string>& kv);
 bool EncryptDpapiPassword(const std::string& plain_utf8, std::string& out_hex);
@@ -93,7 +104,7 @@ bool BindSocketToPhysicalNic(SOCKET s, unsigned long if_index, const std::string
 bool ResolveHostViaPhysicalDns(const std::string& host, const NetIdentity& nic, int timeout_ms, std::string& out_ip);
 std::string ReadCachedPortalIp(const std::string& host = "");
 void SaveCachedPortalIp(const std::string& host, const std::string& ip);
-ResolvedHost ResolveHostWithCache(const std::string& host_name);
+ResolvedHost ResolveHostWithCache(const std::string& host_name, bool allow_save_cache = false);
 bool TestTcpPort(const std::string& target, int port, int timeout_ms = 2000);
 HttpResult InvokeDirectHttp(const std::string& url,
                             const std::string& method = "GET",
@@ -110,7 +121,7 @@ std::string ExtractJsParam(const std::string& html, const std::string& key);
 std::string ExtractUrlWithToken(const std::string& html, const std::string& token);
 NcsiProbeResult ProbeNcsiAndDiscoverPortal(const Config& cfg, int timeout_ms);
 PortalState GetPortalState(const Config& cfg);
-AuthServer ResolveAuthServer(const Config& cfg, const std::string& portal_html);
+AuthServer ResolveAuthServer(const Config& cfg, const std::string& portal_html, bool allow_port80_fallback = false);
 void ResetHijackStreak();
 
 } // namespace bistulink::detail

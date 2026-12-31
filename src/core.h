@@ -13,8 +13,8 @@
 #include <utility>
 #include <vector>
 
-#define BISTULINK_VERSION_STR "1.1.0"
-#define BISTULINK_VERSION_WSTR L"1.1.0"
+#define BISTULINK_VERSION_STR "1.1.1"
+#define BISTULINK_VERSION_WSTR L"1.1.1"
 
 namespace bistulink {
 
@@ -206,8 +206,11 @@ ActionResult ExportMaskedDiagnosis(const Config& cfg, const RuntimeSnapshot& sna
 
 // Background Kernel-Event Daemon & Controlled UI Worker (Zero detach, Zero busy-wait)
 using StateCallback = std::function<void(const RuntimeSnapshot&)>;
+using ActionCallback = std::function<void(const ActionResult&)>;
 void StartDaemon(const Config& initial_cfg, StateCallback on_state);
 void UpdateDaemonConfig(const Config& cfg, bool reset_auth_pause = true);
+void UpdateDaemonConfigAndCheck(const Config& cfg, ActionCallback on_done);
+void PauseAuthByUser(const std::string& reason);
 void RequestDaemonCheckNow(bool force_login);
 void NotifySystemResume();
 void ClearAuthPause();

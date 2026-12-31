@@ -279,6 +279,21 @@ void UpdateTrayIconAndTip(const RuntimeSnapshot& snap) {
     }
 }
 
+void ShowTrayBalloon(const wchar_t* title, const wchar_t* body, DWORD info_flags = NIIF_INFO) {
+    if (EnsureTrayIconAdded()) {
+        NOTIFYICONDATAW bn = g_nid;
+        bn.uFlags = NIF_INFO;
+        bn.dwInfoFlags = info_flags;
+        wcsncpy_s(bn.szInfoTitle, title ? title : L"BistuLink", _TRUNCATE);
+        wcsncpy_s(bn.szInfo, body ? body : L"", _TRUNCATE);
+        if (Shell_NotifyIconW(NIM_MODIFY, &bn)) return;
+    }
+    if (info_flags == NIIF_ERROR || info_flags == NIIF_WARNING) {
+        MessageBoxW(g_hSettingsWnd, body ? body : L"", title ? title : L"BistuLink",
+                    (info_flags == NIIF_ERROR ? MB_ICONERROR : MB_ICONWARNING) | MB_OK);
+    }
+}
+
 void PushStateToWebView() {
     if (!g_webview || !g_webview->IsReady()) return;
     Config cfg_copy;
@@ -310,20 +325,37 @@ void TriggerManualLogout(bool from_ui) {
     }
     EnqueueUiWorkerTask([cfg_copy, from_ui]() {
         ActionResult ar = LogoutOnce(cfg_copy);
+        if (ar.ok) {
+            // 注销成功后立即暂停后台自动重连并同步状态为已手动注销，杜绝 30 秒内后台“复活顶号” [AUD-02]
+            PauseAuthByUser("已手动注销校园网（自动重连已暂停，点击「解除暂停并重试」或切换网络恢复）。");
+        }
         if (from_ui) {
             std::string resp = std::string("{\"type\":\"logoutResult\",\"ok\":") + (ar.ok ? "true" : "false") +
                                ",\"message\":\"" + JsonEscape(ar.message) + "\"}";
             PostJsonToUiThread(resp);
+        } else {
+            ShowTrayBalloon(L"BistuLink · 注销下线",
+                            Utf8ToWide(ar.ok ? "已发送校园网注销请求，并已暂停后台自动重连。" : ar.message).c_str(),
+                            ar.ok ? NIIF_INFO : NIIF_WARNING);
         }
     });
 }
 
 void HandleUiMessage(const std::string& json_utf8) {
     std::vector<std::pair<std::string, std::string>> kv;
+    auto scrub_kv = [&]() {
+        for (auto& p : kv) {
+            if (p.first == "password" && !p.second.empty()) {
+                SecureZeroMemory(&p.second[0], p.second.size());
+                p.second.clear();
+            }
+        }
+    };
     if (!ParseFlatJson(json_utf8, kv)) return;
     std::string type = GetJsonVal(kv, "type");
 
     if (type == "init") {
+        scrub_kv();
         PushStateToWebView();
         return;
     }
@@ -416,6 +448,9 @@ void HandleUiMessage(const std::string& json_utf8) {
             std::lock_guard<std::mutex> lk(g_cfg_mutex);
             next_cfg = g_cfg;
         }
+        std::string old_preset = next_cfg.preset;
+        std::string old_portal = next_cfg.portal_url;
+
         next_cfg.preset = GetJsonVal(kv, "preset", "bistu");
         next_cfg.username = GetJsonVal(kv, "username", next_cfg.username);
         std::string new_pwd = GetJsonVal(kv, "password", "");
@@ -423,9 +458,15 @@ void HandleUiMessage(const std::string& json_utf8) {
             next_cfg.password = new_pwd;
             SecureZeroMemory(&new_pwd[0], new_pwd.size());
         }
+        scrub_kv();
+
         next_cfg.service = GetJsonVal(kv, "service", "1");
         next_cfg.suffix = GetJsonVal(kv, "suffix", "");
         next_cfg.portal_url = GetJsonVal(kv, "portalUrl", "http://lan.bistu.edu.cn/");
+        // 切换高校预设或修改门户地址时同步清空旧 auth_host，防止残留旧认证主机 [AUD-13]
+        if (next_cfg.preset != old_preset || next_cfg.portal_url != old_portal) {
+            next_cfg.auth_host.clear();
+        }
         int port = std::atoi(GetJsonVal(kv, "port", "801").c_str());
         next_cfg.port = port > 0 ? port : 801;
         next_cfg.auto_start = (GetJsonVal(kv, "autoStart") == "true");
@@ -442,27 +483,25 @@ void HandleUiMessage(const std::string& json_utf8) {
         std::string reg_err;
         if (!SetAutoStartEnabled(next_cfg.auto_start, reg_err)) {
             WriteLog(reg_err, "WARN");
+            next_cfg.auto_start = IsAutoStartEnabled();
         }
 
         {
             std::lock_guard<std::mutex> lk(g_cfg_mutex);
             g_cfg = next_cfg;
         }
-        UpdateDaemonConfig(next_cfg, true);
 
-        // 走受控串行 Worker 执行一次直连校验/认证（绝不 detach，且不与守护线程竞态打网关）
-        EnqueueUiWorkerTask([next_cfg]() {
-            ActionResult ar = CheckOrConnectOnce(next_cfg, false);
+        // 收敛为守护线程单入口执行首次检测/认证并统一更新全局快照，消除双认证与状态撕裂 [AUD-04]
+        UpdateDaemonConfigAndCheck(next_cfg, [reg_err](const ActionResult& ar) {
             std::string msg = ar.ok ? ("已保存 · " + ar.message) : ("配置已保存，但" + ar.message);
+            if (!reg_err.empty()) msg += "（自启设置提示：" + reg_err + "）";
             std::string resp = std::string("{\"type\":\"saveResult\",\"ok\":") + (ar.ok ? "true" : "false") +
                                ",\"message\":\"" + JsonEscape(msg) + "\"}";
             PostJsonToUiThread(resp);
-            if (g_hHiddenWnd && IsWindow(g_hHiddenWnd)) {
-                PostMessageW(g_hHiddenWnd, WM_APP_STATE_PUSH, 0, 0);
-            }
         });
         return;
     }
+    scrub_kv();
 }
 
 void CloseSettingsWindowAndReleaseWebView() {
@@ -591,7 +630,11 @@ void ShowTrayContextMenu() {
         case IDM_AUTO_START: {
             bool next = !IsAutoStartEnabled();
             std::string err;
-            SetAutoStartEnabled(next, err);
+            if (!SetAutoStartEnabled(next, err)) {
+                WriteLog(err, "WARN");
+                ShowTrayBalloon(L"BistuLink · 开机自启设置失败", Utf8ToWide(err).c_str(), NIIF_ERROR);
+                next = IsAutoStartEnabled();
+            }
             {
                 std::lock_guard<std::mutex> lk(g_cfg_mutex);
                 g_cfg.auto_start = next;
@@ -606,7 +649,10 @@ void ShowTrayContextMenu() {
                 cfg_copy = g_cfg;
             }
             std::string p;
-            ExportMaskedDiagnosis(cfg_copy, GetCurrentSnapshot(), p);
+            ActionResult ar = ExportMaskedDiagnosis(cfg_copy, GetCurrentSnapshot(), p);
+            ShowTrayBalloon(L"BistuLink · 脱敏诊断导出",
+                            Utf8ToWide(ar.message).c_str(),
+                            ar.ok ? NIIF_INFO : NIIF_ERROR);
             break;
         }
         case IDM_OPEN_DIR:

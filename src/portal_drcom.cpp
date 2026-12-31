@@ -211,7 +211,8 @@ PortalState GetPortalState(const Config& cfg) {
     ParsedUrl pu = ParseUrl(cfg.portal_url);
     if (!pu.valid) return st;
 
-    ResolvedHost ep = ResolveHostWithCache(pu.host);
+    // 解析阶段绝不提前写盘缓存，必须等待后续 Dr.COM 指纹校验通过后才允许落盘，防止恶意热点 DNS 投毒污染 7 天缓存
+    ResolvedHost ep = ResolveHostWithCache(pu.host, false);
     st.used_cache = ep.used_cache;
     st.portal_ip = ep.resolved_ip;
     if (ep.connect_host.empty()) return st;
@@ -258,7 +259,7 @@ PortalState GetPortalState(const Config& cfg) {
     return st;
 }
 
-AuthServer ResolveAuthServer(const Config& cfg, const std::string& portal_html) {
+AuthServer ResolveAuthServer(const Config& cfg, const std::string& portal_html, bool allow_port80_fallback) {
     AuthServer auth;
     auth.host = cfg.auth_host;
     if (auth.host.empty()) {
@@ -277,7 +278,7 @@ AuthServer ResolveAuthServer(const Config& cfg, const std::string& portal_html) 
         }
     }
 
-    ResolvedHost ep = ResolveHostWithCache(auth.host);
+    ResolvedHost ep = ResolveHostWithCache(auth.host, false);
     if (ep.connect_host.empty()) return auth;
     auth.connect_host = ep.connect_host;
     auth.resolved_ip = ep.resolved_ip;
@@ -287,7 +288,9 @@ AuthServer ResolveAuthServer(const Config& cfg, const std::string& portal_html) 
         auth.reachable = true;
         return auth;
     }
-    if (cfg.port_fallback > 0 && cfg.port_fallback != auth.port && TestTcpPort(auth.connect_host, cfg.port_fallback)) {
+    // 仅在门户已通过 Dr.COM 指纹验证（或用户显式配置了 80 端口预设）时才允许回退 80 端口，防止盲打陌生热点网关
+    if (allow_port80_fallback && cfg.port_fallback > 0 && cfg.port_fallback != auth.port &&
+        TestTcpPort(auth.connect_host, cfg.port_fallback)) {
         auth.port = cfg.port_fallback;
         auth.reachable = true;
         return auth;
@@ -415,10 +418,20 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
         return ar;
     }
 
-    // 安全信任边界：检查 302 动态捕获到的门户是否可信，彻底封堵陌生热点凭据外泄！
+    // 安全信任边界 [AUD-01 P0]：
+    // 1) 若 NCSI 检测到 Captive Portal 劫持（200 陌生登录页或相对路径 302），但无法提取出可信校园门户 URL，直接拦截！
+    // 2) 若提取到了动态门户 URL 但不在同根域/白名单内，直接拦截！
     Config eff_cfg = cfg;
-    bool switched_dynamic_portal = false;
-    if (have_ncsi && !ncsi.portal_url.empty()) {
+    if (have_ncsi && ncsi.hijacked) {
+        if (ncsi.portal_url.empty()) {
+            ar.ok = false;
+            ar.untrusted_portal = true;
+            ar.untrusted_host = "未知强制门户";
+            ar.untrusted_url.clear();
+            ar.message = "检测到未知公共热点/强制门户劫持（非本校认证页），为保护账号密码已拦截自动提交。";
+            WriteLog(ar.message + "（原因: " + ncsi.reason + "）", "WARN");
+            return ar;
+        }
         if (!ncsi.trusted_portal) {
             ar.ok = false;
             ar.untrusted_portal = true;
@@ -434,19 +447,33 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
             WriteLog("动态捕获可信同域/白名单门户: " + ncsi.portal_url + "（替代默认 " + cfg.portal_url + "）");
             eff_cfg.portal_url = ncsi.portal_url;
             eff_cfg.auth_host = dyn_pu.host;
-            switched_dynamic_portal = true;
         }
     }
 
     detail::PortalState st = detail::GetPortalState(eff_cfg);
-    if (switched_dynamic_portal && st.reachable && !st.has_drcom_fingerprint) {
+    detail::ParsedUrl eff_pu = detail::ParseUrl(eff_cfg.portal_url);
+    if (!st.reachable) {
         ar.ok = false;
-        ar.untrusted_portal = true;
-        ar.untrusted_host = eff_cfg.auth_host;
-        ar.untrusted_url = eff_cfg.portal_url;
-        ar.message = "动态门户 " + eff_cfg.auth_host + " 未通过 Dr.COM 指纹校验，已拒绝提交凭据。";
+        ar.message = "校园网认证门户当前不可达（可能未连校园网或网关未响应）。";
         WriteLog(ar.message, "WARN");
         return ar;
+    }
+
+    // 全路径强制 Dr.COM 指纹校验（移除 switched_dynamic_portal 限制）：
+    // 即使在恶意热点 DNS 投毒 lan.bistu.edu.cn 指向热点网关时，无 Dr.COM 指纹也立即拦截且不污染缓存
+    if (!st.has_drcom_fingerprint) {
+        ar.ok = false;
+        ar.untrusted_portal = true;
+        ar.untrusted_host = eff_pu.valid ? eff_pu.host : eff_cfg.auth_host;
+        ar.untrusted_url = eff_cfg.portal_url;
+        ar.message = "门户 " + ar.untrusted_host + " 未通过 Dr.COM 指纹校验（疑似公共热点 DNS 劫持），已拒绝提交凭据。";
+        WriteLog(ar.message, "WARN");
+        return ar;
+    }
+
+    // 仅在严格通过 Dr.COM 指纹校验后，才将门户真实 IP 落盘至 7 天缓存
+    if (eff_pu.valid && !st.portal_ip.empty() && !st.used_cache) {
+        detail::SaveCachedPortalIp(eff_pu.host, st.portal_ip);
     }
 
     if (st.online && !force_login) {
@@ -455,7 +482,8 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
                  nic.adapter_name + " (" + nic.ip + ") 重新提交认证。", "WARN");
     }
 
-    detail::AuthServer auth = detail::ResolveAuthServer(eff_cfg, st.portal_text);
+    bool allow_p80 = st.has_drcom_fingerprint || (eff_cfg.port == 80);
+    detail::AuthServer auth = detail::ResolveAuthServer(eff_cfg, st.portal_text, allow_p80);
     if (auth.connect_host.empty() || !auth.reachable) {
         ar.ok = false;
         ar.message = "校园网认证服务器当前不可达（可能未连校园网）。";
@@ -475,8 +503,12 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
                          "&wlan_user_mac=" + nic.mac +
                          "&wlan_vlan_id=0&wlan_ac_ip=&wlan_ac_name=&jsVersion=4.X";
         std::string logout_url = detail::BuildEndpointUrl("http", auth.connect_host, auth.port, "/eportal/portal/logout?" + lq);
-        (void)detail::InvokeDirectHttp(logout_url, "GET", "", "", eff_cfg.portal_url, hdr, 5000, false);
-        Sleep(600);
+        (void)detail::InvokeDirectHttp(logout_url, "GET", "", "", eff_cfg.portal_url, hdr, 5000, true);
+        if (!detail::InterruptibleSleepMs(600)) {
+            ar.ok = false;
+            ar.message = "程序正在退出，已中止认证。";
+            return ar;
+        }
         g_hijack_after_ok_streak.store(0);
     }
 
@@ -491,7 +523,8 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
     WriteLog("发起认证: http://" + auth.host + ":" + std::to_string(auth.port) + "/eportal/portal/login 出口=" +
              nic.adapter_name + " (" + nic.ip + ")");
 
-    detail::HttpResult res = detail::InvokeDirectHttp(login_url, "GET", "", "", eff_cfg.portal_url, hdr, 10000, false);
+    // 登录请求强制 no_redirect = true，杜绝恶意网关 302 将含明文凭据的 GET 请求转发至外部域名
+    detail::HttpResult res = detail::InvokeDirectHttp(login_url, "GET", "", "", eff_cfg.portal_url, hdr, 10000, true);
     if (!q.empty()) SecureZeroMemory(&q[0], q.size());
     if (!login_url.empty()) SecureZeroMemory(&login_url[0], login_url.size());
 
@@ -521,7 +554,7 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
         std::string body_gbk = detail::Utf8ToGbk(body);
         if (!body.empty()) SecureZeroMemory(&body[0], body.size());
         detail::HttpResult r2 = detail::InvokeDirectHttp(lurl, "POST", body_gbk,
-                                                         "application/x-www-form-urlencoded", eff_cfg.portal_url, hdr, 10000, false);
+                                                         "application/x-www-form-urlencoded", eff_cfg.portal_url, hdr, 10000, true);
         if (!body_gbk.empty()) SecureZeroMemory(&body_gbk[0], body_gbk.size());
         if (r2.status > 0) {
             html = r2.raw;
@@ -531,7 +564,12 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
     }
 
     std::string next_url = detail::ExtractUrlWithToken(html, "Dr.COMWebLoginID_");
-    if (!next_url.empty()) (void)detail::InvokeDirectHttp(next_url, "GET", "", "", "", "", 5000, false);
+    if (!next_url.empty()) {
+        detail::ParsedUrl npu = detail::ParseUrl(next_url);
+        if (npu.valid && IsTrustedDynamicPortalHost(npu.host, eff_cfg)) {
+            (void)detail::InvokeDirectHttp(next_url, "GET", "", "", "", "", 5000, true);
+        }
+    }
 
     // 确定性账号/密码错误直接判定返回，不等 3.5 秒放行窗口
     if (code != 1 && IsDeterministicAuthFailure(msg, html)) {
@@ -547,7 +585,11 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
     static const DWORD kVerifyDelaysMs[] = {800, 1200, 1500};
     std::string post_err;
     for (DWORD delay_ms : kVerifyDelaysMs) {
-        Sleep(delay_ms);
+        if (!detail::InterruptibleSleepMs(delay_ms)) {
+            ar.ok = false;
+            ar.message = "程序正在退出，已中止放行校验。";
+            return ar;
+        }
         if (TestOnline(eff_cfg, 3500, 4500, &post_err)) {
             g_hijack_after_ok_streak.store(0);
             ar.ok = true;
@@ -585,7 +627,7 @@ ActionResult LogoutOnce(const Config& cfg) {
     }
 
     detail::PortalState st = detail::GetPortalState(cfg);
-    detail::AuthServer auth = detail::ResolveAuthServer(cfg, st.portal_text);
+    detail::AuthServer auth = detail::ResolveAuthServer(cfg, st.portal_text, st.has_drcom_fingerprint || cfg.port == 80);
     if (auth.connect_host.empty() || !auth.reachable) {
         ar.ok = false;
         ar.message = "校园网认证服务器不可达，无法发送注销请求。";
@@ -602,7 +644,7 @@ ActionResult LogoutOnce(const Config& cfg) {
     std::string logout_url = detail::BuildEndpointUrl("http", auth.connect_host, auth.port, "/eportal/portal/logout?" + lq);
 
     WriteLog("用户主动发起校园网注销: http://" + auth.host + ":" + std::to_string(auth.port) + "/eportal/portal/logout");
-    detail::HttpResult res = detail::InvokeDirectHttp(logout_url, "GET", "", "", cfg.portal_url, hdr, 6000, false);
+    detail::HttpResult res = detail::InvokeDirectHttp(logout_url, "GET", "", "", cfg.portal_url, hdr, 6000, true);
     if (res.status > 0) {
         g_hijack_after_ok_streak.store(0);
         ar.ok = true;

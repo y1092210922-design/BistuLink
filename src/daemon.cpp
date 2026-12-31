@@ -17,6 +17,10 @@
 
 namespace bistulink {
 
+namespace detail {
+std::atomic<bool> g_shutdown_requested{false};
+}
+
 namespace {
 
 constexpr wchar_t kRunRegPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -26,14 +30,19 @@ std::mutex g_daemon_mutex;
 Config g_daemon_cfg;
 RuntimeSnapshot g_snapshot;
 StateCallback g_state_cb;
+ActionCallback g_pending_save_cb;
+std::string g_user_pause_reason;
 
 std::thread g_daemon_thread;
 HANDLE g_wake_event = nullptr;
+HANDLE g_shutdown_event = nullptr;
 std::atomic<bool> g_daemon_running{false};
 std::atomic<ULONGLONG> g_last_net_change_tick{0};
 std::atomic<int> g_manual_req{0}; // 0=none, 1=check/connect, 2=force
 std::atomic<bool> g_resume_req{false};
 std::atomic<bool> g_reset_pause_req{false};
+std::atomic<bool> g_save_check_req{false};
+std::atomic<bool> g_user_pause_req{false};
 
 // 受控串行 UI 后台任务队列（彻底消灭 std::thread::detach 野线程）
 std::mutex g_worker_mutex;
@@ -153,7 +162,9 @@ void DaemonThreadMain() {
 
     Config cfg = getCfg();
     detail::ParsedUrl pu = detail::ParseUrl(cfg.portal_url);
-    if (pu.valid) (void)detail::ResolveHostWithCache(pu.host);
+    if (pu.valid) {
+        detail::SetActivePortalHostForRouting(pu.host);
+    }
 
     int consecutive_fail = 0;
     int offline_poll_streak = 0;
@@ -206,6 +217,64 @@ void DaemonThreadMain() {
         cfg = getCfg();
         poll_ms = static_cast<ULONGLONG>(std::max(10, cfg.interval_sec)) * 1000ULL;
 
+        // 0a. 用户手动注销暂停自动重连 [AUD-02]
+        if (g_user_pause_req.exchange(false)) {
+            std::string reason;
+            {
+                std::lock_guard<std::mutex> lk(g_daemon_mutex);
+                reason = g_user_pause_reason;
+            }
+            consecutive_fail = 0;
+            offline_poll_streak = 0;
+            auth_paused = true;
+            pause_reason = reason.empty() ? "已手动注销校园网（自动重连已暂停）" : reason;
+            detail::ResetHijackStreak();
+            snap.state = ConnState::Offline;
+            snap.state_text = "已手动注销";
+            snap.last_action = pause_reason;
+            snap.auth_paused = true;
+            snap.auth_pause_reason = pause_reason;
+            snap.untrusted_portal_host.clear();
+            snap.untrusted_portal_url.clear();
+            PublishSnapshot(snap);
+            next_login_retry = 0ULL;
+            next_poll = GetTickCount64() + poll_ms;
+            continue;
+        }
+
+        // 0b. 「保存并连接」守护线程单入口校验与快照更新 [AUD-04]
+        if (g_save_check_req.exchange(false)) {
+            g_reset_pause_req.store(false);
+            ActionCallback save_cb;
+            {
+                std::lock_guard<std::mutex> lk(g_daemon_mutex);
+                save_cb = std::move(g_pending_save_cb);
+            }
+            consecutive_fail = 0;
+            offline_poll_streak = 0;
+            auth_paused = false;
+            pause_reason.clear();
+            detail::ResetHijackStreak();
+            snap.net = GetActiveCampusIdentity();
+            snap.auto_start_enabled = IsAutoStartEnabled();
+            snap.state = ConnState::Reconnecting;
+            snap.state_text = "正在检测…";
+            snap.last_action = "配置已保存，正在执行物理直连检测";
+            snap.auth_paused = false;
+            snap.auth_pause_reason.clear();
+            snap.untrusted_portal_host.clear();
+            snap.untrusted_portal_url.clear();
+            PublishSnapshot(snap);
+
+            ActionResult ar = CheckOrConnectOnce(cfg, false);
+            ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_reason);
+            PublishSnapshot(snap);
+            if (save_cb) save_cb(ar);
+            next_login_retry = ar.ok ? 0ULL : (GetTickCount64() + 30000ULL);
+            next_poll = GetTickCount64() + (ar.ok ? poll_ms : ComputeOfflinePollBackoffMs(offline_poll_streak));
+            continue;
+        }
+
         if (g_reset_pause_req.exchange(false)) {
             consecutive_fail = 0;
             offline_poll_streak = 0;
@@ -224,7 +293,7 @@ void DaemonThreadMain() {
         int mreq = g_manual_req.exchange(0);
         if (mreq > 0) {
             bool force = (mreq == 2);
-            if (force) {
+            if (force || detail::ContainsI(pause_reason, "手动注销")) {
                 consecutive_fail = 0;
                 auth_paused = false;
                 pause_reason.clear();
@@ -253,7 +322,7 @@ void DaemonThreadMain() {
         bool kernel_changed = (latest != handled_tick);
         if (kernel_changed) {
             while (g_daemon_running.load() && (GetTickCount64() - g_last_net_change_tick.load() < 1500ULL)) {
-                Sleep(200);
+                if (!detail::InterruptibleSleepMs(200)) break;
             }
             handled_tick = g_last_net_change_tick.load();
             now = GetTickCount64();
@@ -378,9 +447,8 @@ void DaemonThreadMain() {
                     next_poll = GetTickCount64() + ComputeOfflinePollBackoffMs(offline_poll_streak);
                 }
             } else {
-                // 在线态偶发抖动二次复检
-                Sleep(2000);
-                if (!g_daemon_running.load()) break;
+                // 在线态偶发抖动二次复检（可被退出信号立即打断）
+                if (!detail::InterruptibleSleepMs(2000) || !g_daemon_running.load()) break;
                 if (!TestOnline(cfg, 4000, 5000, &poll_err, &ncsi)) {
                     if (cfg.auto_reconnect && cfg.has_saved_config && !auth_paused) {
                         WriteLog("巡检连续两次物理口直连失败（" + poll_err + "），触发自动重连。", "WARN");
@@ -523,6 +591,9 @@ bool LoadConfig(Config& cfg) {
 
     cfg.has_saved_config = (!detail::Trim(cfg.username).empty() && !detail::Trim(cfg.password.str()).empty());
 
+    detail::ParsedUrl loaded_pu = detail::ParseUrl(cfg.portal_url);
+    if (loaded_pu.valid) detail::SetActivePortalHostForRouting(loaded_pu.host);
+
     if (needs_resave && cfg.has_saved_config) {
         std::string err;
         if (SaveConfig(cfg, err)) {
@@ -628,8 +699,45 @@ ActionResult ExportMaskedDiagnosis(const Config& cfg, const RuntimeSnapshot& sna
     return ar;
 }
 
+namespace detail {
+
+void ResetShutdownFlag() {
+    g_shutdown_requested.store(false);
+    if (g_shutdown_event) ResetEvent(g_shutdown_event);
+}
+
+void SignalShutdownFlag() {
+    g_shutdown_requested.store(true);
+    if (g_shutdown_event) SetEvent(g_shutdown_event);
+}
+
+bool InterruptibleSleepMs(DWORD ms) {
+    if (g_shutdown_requested.load()) return false;
+    if (g_shutdown_event) {
+        DWORD wr = WaitForSingleObject(g_shutdown_event, ms);
+        return (wr == WAIT_TIMEOUT) && !g_shutdown_requested.load();
+    }
+    ULONGLONG end = GetTickCount64() + ms;
+    while (!g_shutdown_requested.load()) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= end) return true;
+        DWORD slice = static_cast<DWORD>(std::min<ULONGLONG>(end - now, 100ULL));
+        Sleep(slice);
+    }
+    return false;
+}
+
+} // namespace detail
+
 void StartDaemon(const Config& initial_cfg, StateCallback on_state) {
     if (g_daemon_running.load()) return;
+    if (!g_shutdown_event) {
+        g_shutdown_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    detail::ResetShutdownFlag();
+    detail::ParsedUrl pu = detail::ParseUrl(initial_cfg.portal_url);
+    if (pu.valid) detail::SetActivePortalHostForRouting(pu.host);
+
     {
         std::lock_guard<std::mutex> lk(g_daemon_mutex);
         g_daemon_cfg = initial_cfg;
@@ -646,11 +754,47 @@ void StartDaemon(const Config& initial_cfg, StateCallback on_state) {
 }
 
 void UpdateDaemonConfig(const Config& cfg, bool reset_auth_pause) {
+    detail::ParsedUrl pu = detail::ParseUrl(cfg.portal_url);
+    if (pu.valid) detail::SetActivePortalHostForRouting(pu.host);
     {
         std::lock_guard<std::mutex> lk(g_daemon_mutex);
         g_daemon_cfg = cfg;
     }
     if (reset_auth_pause) g_reset_pause_req.store(true);
+    if (g_wake_event) SetEvent(g_wake_event);
+}
+
+void UpdateDaemonConfigAndCheck(const Config& cfg, ActionCallback on_done) {
+    detail::ParsedUrl pu = detail::ParseUrl(cfg.portal_url);
+    if (pu.valid) detail::SetActivePortalHostForRouting(pu.host);
+    {
+        std::lock_guard<std::mutex> lk(g_daemon_mutex);
+        g_daemon_cfg = cfg;
+        g_pending_save_cb = std::move(on_done);
+    }
+    g_user_pause_req.store(false);
+    g_reset_pause_req.store(true);
+    g_save_check_req.store(true);
+    if (g_wake_event) SetEvent(g_wake_event);
+}
+
+void PauseAuthByUser(const std::string& reason) {
+    RuntimeSnapshot snap;
+    {
+        std::lock_guard<std::mutex> lk(g_daemon_mutex);
+        g_user_pause_reason = reason;
+        snap = g_snapshot;
+    }
+    snap.state = ConnState::Offline;
+    snap.state_text = "已手动注销";
+    snap.last_action = reason.empty() ? "已手动注销校园网（自动重连已暂停）" : reason;
+    snap.auth_paused = true;
+    snap.auth_pause_reason = snap.last_action;
+    snap.untrusted_portal_host.clear();
+    snap.untrusted_portal_url.clear();
+    PublishSnapshot(snap);
+
+    g_user_pause_req.store(true);
     if (g_wake_event) SetEvent(g_wake_event);
 }
 
@@ -677,7 +821,12 @@ void EnqueueUiWorkerTask(std::function<void()> task) {
 }
 
 void StopDaemon() {
-    // 1. 先停受控 UI 后台队列并等待完成（杜绝退出时访问已销毁全局对象或 WSACleanup）
+    // 0. 第一时间置退出标志并唤醒所有等待/Socket，确保退出与关机在 ~300ms 内完成 [AUD-08]
+    detail::SignalShutdownFlag();
+    bool was_running = g_daemon_running.exchange(false);
+    if (g_wake_event) SetEvent(g_wake_event);
+
+    // 1. 停止受控 UI 后台队列并等待完成
     {
         std::lock_guard<std::mutex> lk(g_worker_mutex);
         g_worker_running = false;
@@ -686,13 +835,17 @@ void StopDaemon() {
     g_worker_cv.notify_all();
     if (g_worker_thread.joinable()) g_worker_thread.join();
 
-    // 2. 再停守护线程
-    if (!g_daemon_running.exchange(false)) return;
-    if (g_wake_event) SetEvent(g_wake_event);
-    if (g_daemon_thread.joinable()) g_daemon_thread.join();
+    // 2. 等待守护线程退出
+    if (was_running && g_daemon_thread.joinable()) {
+        g_daemon_thread.join();
+    }
     if (g_wake_event) {
         CloseHandle(g_wake_event);
         g_wake_event = nullptr;
+    }
+    if (g_shutdown_event) {
+        CloseHandle(g_shutdown_event);
+        g_shutdown_event = nullptr;
     }
 }
 

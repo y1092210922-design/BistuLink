@@ -36,6 +36,16 @@ struct HostCacheEntry {
 };
 
 std::mutex g_cache_mutex;
+bool g_cache_loaded = false;
+std::map<std::string, HostCacheEntry> g_cache_mem;
+
+std::atomic<bool> g_loopback_test_mode{false};
+std::mutex g_routing_host_mutex;
+std::string g_routing_portal_host = "lan.bistu.edu.cn";
+
+bool IsLoopbackIpv4(const std::string& ip) {
+    return ip == "127.0.0.1";
+}
 
 int RemainingMs(ULONGLONG deadline) {
     ULONGLONG now = GetTickCount64();
@@ -45,16 +55,26 @@ int RemainingMs(ULONGLONG deadline) {
 }
 
 bool SocketWait(SOCKET s, bool for_write, int timeout_ms) {
-    if (timeout_ms <= 0) return false;
-    fd_set rfds{}, wfds{}, efds{};
-    FD_ZERO(&rfds); FD_ZERO(&wfds); FD_ZERO(&efds);
-    if (for_write) FD_SET(s, &wfds);
-    else FD_SET(s, &rfds);
-    FD_SET(s, &efds);
-    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-    int r = select(0, for_write ? nullptr : &rfds, for_write ? &wfds : nullptr, &efds, &tv);
-    if (r <= 0) return false;
-    return for_write ? (FD_ISSET(s, &wfds) != 0) : (FD_ISSET(s, &rfds) != 0);
+    if (timeout_ms <= 0 || detail::g_shutdown_requested.load()) return false;
+    ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(timeout_ms);
+    while (!detail::g_shutdown_requested.load()) {
+        int rem = RemainingMs(deadline);
+        if (rem <= 0) return false;
+        int slice = std::min(rem, 200);
+        fd_set rfds{}, wfds{}, efds{};
+        FD_ZERO(&rfds); FD_ZERO(&wfds); FD_ZERO(&efds);
+        if (for_write) FD_SET(s, &wfds);
+        else FD_SET(s, &rfds);
+        FD_SET(s, &efds);
+        timeval tv{slice / 1000, (slice % 1000) * 1000};
+        int r = select(0, for_write ? nullptr : &rfds, for_write ? &wfds : nullptr, &efds, &tv);
+        if (r < 0) return false;
+        if (r > 0) {
+            if (FD_ISSET(s, &efds)) return false;
+            return for_write ? (FD_ISSET(s, &wfds) != 0) : (FD_ISSET(s, &rfds) != 0);
+        }
+    }
+    return false;
 }
 
 bool SendAllDeadline(SOCKET s, const char* data, size_t len, ULONGLONG deadline) {
@@ -98,7 +118,8 @@ SOCKET ConnectPhysicalTcp(const std::string& ip, int port, const NetIdentity& ni
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return INVALID_SOCKET;
 
-    if (nic.has_valid_ip && nic.if_index > 0) {
+    bool skip_nic_bind = (g_loopback_test_mode.load() && IsLoopbackIpv4(ip));
+    if (!skip_nic_bind && nic.has_valid_ip && nic.if_index > 0) {
         detail::BindSocketToPhysicalNic(s, nic.if_index, nic.ip);
     }
 
@@ -109,16 +130,10 @@ SOCKET ConnectPhysicalTcp(const std::string& ip, int port, const NetIdentity& ni
 
     if (WSAGetLastError() == WSAEWOULDBLOCK) {
         int rem = RemainingMs(deadline);
-        if (rem > 0) {
-            fd_set wfds{}, efds{};
-            FD_ZERO(&wfds); FD_SET(s, &wfds);
-            FD_ZERO(&efds); FD_SET(s, &efds);
-            timeval tv{rem / 1000, (rem % 1000) * 1000};
-            if (select(0, nullptr, &wfds, &efds, &tv) > 0 && FD_ISSET(s, &wfds)) {
-                int serr = 0, slen = sizeof(serr);
-                if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&serr), &slen) == 0 && serr == 0) {
-                    return s;
-                }
+        if (rem > 0 && SocketWait(s, true, rem)) {
+            int serr = 0, slen = sizeof(serr);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&serr), &slen) == 0 && serr == 0) {
+                return s;
             }
         }
     }
@@ -126,29 +141,45 @@ SOCKET ConnectPhysicalTcp(const std::string& ip, int port, const NetIdentity& ni
     return INVALID_SOCKET;
 }
 
-bool IsChunkedBodyComplete(const std::string& body) {
-    size_t pos = 0;
-    while (pos < body.size()) {
-        size_t crlf = body.find("\r\n", pos);
+// 零拷贝增量 Chunked 结束判定：记住已完整扫过的 chunk 边界 scan_pos，O(N) 避免 O(N^2) 拷贝
+bool IsChunkedBodyComplete(const char* data, size_t len, size_t& scan_pos) {
+    auto find_seq = [&](size_t from, const char* seq, size_t seq_len) -> size_t {
+        if (from + seq_len > len) return std::string::npos;
+        for (size_t i = from; i + seq_len <= len; ++i) {
+            if (std::memcmp(data + i, seq, seq_len) == 0) return i;
+        }
+        return std::string::npos;
+    };
+
+    size_t pos = scan_pos;
+    while (pos < len) {
+        size_t crlf = find_seq(pos, "\r\n", 2);
         if (crlf == std::string::npos) return false;
-        std::string hex = body.substr(pos, crlf - pos);
+        std::string hex(data + pos, crlf - pos);
         size_t semi = hex.find(';');
-        if (semi != std::string::npos) hex = hex.substr(0, semi);
+        if (semi != std::string::npos) hex.resize(semi);
         size_t chunk_sz = 0;
         try {
             chunk_sz = std::stoul(detail::Trim(hex), nullptr, 16);
         } catch (...) {
             return false;
         }
-        pos = crlf + 2;
+        size_t data_start = crlf + 2;
         if (chunk_sz == 0) {
             // 终结块后应至少有 \r\n（允许可选 trailer + \r\n\r\n）
-            if (pos + 2 <= body.size() && body[pos] == '\r' && body[pos + 1] == '\n') return true;
-            if (body.find("\r\n\r\n", pos) != std::string::npos) return true;
+            if (data_start + 2 <= len && data[data_start] == '\r' && data[data_start + 1] == '\n') {
+                scan_pos = data_start + 2;
+                return true;
+            }
+            if (find_seq(data_start, "\r\n\r\n", 4) != std::string::npos) {
+                scan_pos = len;
+                return true;
+            }
             return false;
         }
-        if (pos + chunk_sz + 2 > body.size()) return false;
-        pos += chunk_sz + 2;
+        if (data_start + chunk_sz + 2 > len) return false;
+        pos = data_start + chunk_sz + 2;
+        scan_pos = pos;
     }
     return false;
 }
@@ -204,10 +235,12 @@ DWORD QueryBestInterfaceIndex(const char* ipv4_str) {
     return (GetBestInterface(addr.S_un.S_addr, &idx) == NO_ERROR) ? idx : 0;
 }
 
-std::map<std::string, HostCacheEntry> LoadHostCacheMap() {
-    std::map<std::string, HostCacheEntry> out;
+void EnsureHostCacheLoadedLocked() {
+    if (g_cache_loaded) return;
+    g_cache_loaded = true;
+    g_cache_mem.clear();
     std::string raw;
-    if (!detail::ReadFileBytes(detail::g_cache_path, raw)) return out;
+    if (!detail::ReadFileBytes(detail::g_cache_path, raw)) return;
     int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
     std::istringstream iss(raw);
     std::string line;
@@ -218,7 +251,7 @@ std::map<std::string, HostCacheEntry> LoadHostCacheMap() {
         if (p1 == std::string::npos) {
             // 兼容旧版单 IP 缓存，挂在 "*" 兜底键下
             if (IsRealLanOrPublicIp(line)) {
-                out["*"] = HostCacheEntry{line, now_ts};
+                g_cache_mem["*"] = HostCacheEntry{line, now_ts};
             }
             continue;
         }
@@ -228,16 +261,15 @@ std::map<std::string, HostCacheEntry> LoadHostCacheMap() {
         int64_t ts = (p2 == std::string::npos) ? now_ts : std::atoll(line.substr(p2 + 1).c_str());
         if (!host.empty() && IsRealLanOrPublicIp(ip)) {
             if (ts <= 0 || (now_ts - ts) <= kPortalCacheTtlSec) {
-                out[host] = HostCacheEntry{ip, ts > 0 ? ts : now_ts};
+                g_cache_mem[host] = HostCacheEntry{ip, ts > 0 ? ts : now_ts};
             }
         }
     }
-    return out;
 }
 
-void SaveHostCacheMap(const std::map<std::string, HostCacheEntry>& m) {
+void SaveHostCacheMapLocked() {
     std::ostringstream oss;
-    for (const auto& kv : m) {
+    for (const auto& kv : g_cache_mem) {
         if (kv.first == "*") continue;
         oss << kv.first << "|" << kv.second.ip << "|" << kv.second.updated_at << "\r\n";
     }
@@ -604,6 +636,10 @@ std::string DecodeChunkedBody(const std::string& body) {
 }
 
 std::vector<uint8_t> BuildDnsQueryPacket(const std::string& host, uint16_t tx_id) {
+    std::string clean = detail::Trim(host);
+    while (!clean.empty() && clean.back() == '.') clean.pop_back();
+    if (clean.empty() || clean.size() > 253) return {};
+
     std::vector<uint8_t> pkt;
     pkt.reserve(64);
     // DNS Header (12 bytes): ID, Flags=0x0100 (RD=1), QDCOUNT=1, AN/NS/AR=0
@@ -616,13 +652,13 @@ std::vector<uint8_t> BuildDnsQueryPacket(const std::string& host, uint16_t tx_id
     pkt.push_back(0x00); pkt.push_back(0x00);
 
     size_t start = 0;
-    while (start < host.size()) {
-        size_t dot = host.find('.', start);
-        size_t end = (dot == std::string::npos) ? host.size() : dot;
+    while (start < clean.size()) {
+        size_t dot = clean.find('.', start);
+        size_t end = (dot == std::string::npos) ? clean.size() : dot;
         size_t len = end - start;
         if (len == 0 || len > 63) return {};
         pkt.push_back(static_cast<uint8_t>(len));
-        for (size_t i = start; i < end; ++i) pkt.push_back(static_cast<uint8_t>(host[i]));
+        for (size_t i = start; i < end; ++i) pkt.push_back(static_cast<uint8_t>(clean[i]));
         if (dot == std::string::npos) break;
         start = dot + 1;
     }
@@ -769,9 +805,33 @@ bool BindSocketToPhysicalNic(SOCKET s, unsigned long if_index, const std::string
     return ok;
 }
 
+void SetLoopbackTestMode(bool enable) {
+    g_loopback_test_mode.store(enable);
+}
+
+bool IsLoopbackTestMode() {
+    return g_loopback_test_mode.load();
+}
+
+void SetActivePortalHostForRouting(const std::string& host) {
+    std::string h = ToLowerAscii(Trim(host));
+    std::lock_guard<std::mutex> lk(g_routing_host_mutex);
+    g_routing_portal_host = h.empty() ? "lan.bistu.edu.cn" : h;
+}
+
+void ResetHostCacheForTest() {
+    std::lock_guard<std::mutex> lk(g_cache_mutex);
+    g_cache_loaded = false;
+    g_cache_mem.clear();
+}
+
 bool ResolveHostViaPhysicalDns(const std::string& host, const NetIdentity& nic, int timeout_ms, std::string& out_ip) {
     out_ip.clear();
     if (host.empty()) return false;
+    if (g_loopback_test_mode.load() && IsLoopbackIpv4(host)) {
+        out_ip = host;
+        return true;
+    }
     if (IsRealLanOrPublicIp(host)) {
         out_ip = host;
         return true;
@@ -852,36 +912,50 @@ bool ResolveHostViaPhysicalDns(const std::string& host, const NetIdentity& nic, 
 
 std::string ReadCachedPortalIp(const std::string& host) {
     std::lock_guard<std::mutex> lk(g_cache_mutex);
-    auto m = LoadHostCacheMap();
+    EnsureHostCacheLoadedLocked();
+    int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+    auto valid_entry = [&](const std::string& k) -> std::string {
+        auto it = g_cache_mem.find(k);
+        if (it == g_cache_mem.end()) return "";
+        if (it->second.updated_at > 0 && (now_ts - it->second.updated_at) > kPortalCacheTtlSec) {
+            g_cache_mem.erase(it);
+            return "";
+        }
+        return it->second.ip;
+    };
+
     if (!host.empty()) {
         std::string key = ToLowerAscii(Trim(host));
-        auto it = m.find(key);
-        if (it != m.end()) return it->second.ip;
+        std::string ip = valid_entry(key);
+        if (!ip.empty()) return ip;
+        // 严格域名隔离 [AUD-03]：仅默认北信科域名兼容历史单 IP 键 "*"，绝不跨域名串台返回其他主机 IP
+        if (key == "lan.bistu.edu.cn") return valid_entry("*");
+        return "";
     }
-    if (m.count("lan.bistu.edu.cn")) return m["lan.bistu.edu.cn"].ip;
-    if (m.count("*")) return m["*"].ip;
-    return m.empty() ? "" : m.begin()->second.ip;
+    std::string def_ip = valid_entry("lan.bistu.edu.cn");
+    if (!def_ip.empty()) return def_ip;
+    return valid_entry("*");
 }
 
 void SaveCachedPortalIp(const std::string& host, const std::string& ip) {
     if (host.empty() || !IsRealLanOrPublicIp(ip)) return;
     std::string key = ToLowerAscii(Trim(host));
     std::lock_guard<std::mutex> lk(g_cache_mutex);
-    auto m = LoadHostCacheMap();
+    EnsureHostCacheLoadedLocked();
     int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
-    auto it = m.find(key);
-    if (it != m.end() && it->second.ip == ip && (now_ts - it->second.updated_at) < 3600) {
+    auto it = g_cache_mem.find(key);
+    if (it != g_cache_mem.end() && it->second.ip == ip && (now_ts - it->second.updated_at) < 3600) {
         return;
     }
-    m[key] = HostCacheEntry{ip, now_ts};
-    SaveHostCacheMap(m);
+    g_cache_mem[key] = HostCacheEntry{ip, now_ts};
+    SaveHostCacheMapLocked();
 }
 
-ResolvedHost ResolveHostWithCache(const std::string& host_name) {
+ResolvedHost ResolveHostWithCache(const std::string& host_name, bool allow_save_cache) {
     ResolvedHost rh;
     rh.host_name = host_name;
     if (host_name.empty()) return rh;
-    if (IsRealLanOrPublicIp(host_name)) {
+    if ((g_loopback_test_mode.load() && IsLoopbackIpv4(host_name)) || IsRealLanOrPublicIp(host_name)) {
         rh.connect_host = host_name;
         rh.resolved_ip = host_name;
         rh.dns_ok = true;
@@ -894,7 +968,9 @@ ResolvedHost ResolveHostWithCache(const std::string& host_name) {
         rh.resolved_ip = ip;
         rh.connect_host = ip; // 直接使用已验证非 Fake-IP 的真实物理 IP，避免重复解析踩坑
         rh.dns_ok = true;
-        SaveCachedPortalIp(host_name, ip);
+        if (allow_save_cache) {
+            SaveCachedPortalIp(host_name, ip);
+        }
         return rh;
     }
 
@@ -960,7 +1036,9 @@ static HttpResult InvokeBoundHttpSingle(const std::string& url,
     std::string req_str = req.str();
     if (!body.empty()) req_str.append(body);
 
-    if (!SendAllDeadline(s, req_str.data(), req_str.size(), deadline)) {
+    bool sent_ok = SendAllDeadline(s, req_str.data(), req_str.size(), deadline);
+    if (!req_str.empty()) SecureZeroMemory(&req_str[0], req_str.size());
+    if (!sent_ok) {
         res.win_err = WSAGetLastError();
         res.error = "BoundHTTP send failed";
         closesocket(s);
@@ -973,6 +1051,7 @@ static HttpResult InvokeBoundHttpSingle(const std::string& url,
     long long content_len = -1;
     bool is_chunked = false;
     bool parsed_headers = false;
+    size_t chunk_scan_pos = 0;
 
     while (resp.size() < 2 * 1024 * 1024) {
         int n = RecvSomeDeadline(s, buf, sizeof(buf), deadline);
@@ -1009,7 +1088,7 @@ static HttpResult InvokeBoundHttpSingle(const std::string& url,
         if (parsed_headers) {
             size_t body_got = resp.size() - (hdr_end + 4);
             if (content_len >= 0 && body_got >= static_cast<size_t>(content_len)) break;
-            if (is_chunked && IsChunkedBodyComplete(resp.substr(hdr_end + 4))) break;
+            if (is_chunked && IsChunkedBodyComplete(resp.data() + hdr_end + 4, body_got, chunk_scan_pos)) break;
         }
     }
     closesocket(s);
@@ -1081,12 +1160,14 @@ HttpResult InvokeDirectHttp(const std::string& url,
     ParsedUrl pu = ParseUrl(url);
     if (!pu.valid) { res.error = "Invalid URL"; return res; }
 
-    // 纯 HTTP 请求优先走原生 Winsock2 物理口直通（物理口 UDP DNS + IP_UNICAST_IF + 受控 302 跟随）
+    // 纯 HTTP 请求走原生 Winsock2 物理口直通；检测到有效物理网卡时绝不回退未绑定 WinHTTP [AUD-07]
     if (!pu.is_https) {
         NetIdentity nic = GetActiveCampusIdentity();
+        if (g_loopback_test_mode.load() && IsLoopbackIpv4(pu.host)) {
+            return InvokeBoundHttp(url, nic, method, body, content_type, referer, host_header, timeout_ms, no_redirect);
+        }
         if (nic.has_valid_ip && nic.if_index > 0) {
-            HttpResult br = InvokeBoundHttp(url, nic, method, body, content_type, referer, host_header, timeout_ms, no_redirect);
-            if (br.status > 0) return br;
+            return InvokeBoundHttp(url, nic, method, body, content_type, referer, host_header, timeout_ms, no_redirect);
         }
     }
 
@@ -1189,11 +1270,6 @@ bool ProbeStrictHttps(const std::string& url, int timeout_ms, std::string& out_e
         if (ProbeStrictHttpsPhysical(url, nic, timeout_ms, phys_err)) {
             return true;
         }
-        // 如果是明确的 TLS 证书劫持，直接快速判定为劫持，不走 WinHTTP 浪费时间
-        if (ContainsI(phys_err, "证书校验失败") || ContainsI(phys_err, "劫持")) {
-            out_err = phys_err;
-            return false;
-        }
         out_err = phys_err;
         return false;
     }
@@ -1216,8 +1292,18 @@ bool ProbeStrictHttps(const std::string& url, int timeout_ms, std::string& out_e
 NetIdentity GetActiveCampusIdentity() {
     NetIdentity result;
     DWORD best_inet_if = QueryBestInterfaceIndex("223.5.5.5");
-    std::string cached_p = detail::ReadCachedPortalIp("lan.bistu.edu.cn");
-    DWORD best_portal_if = QueryBestInterfaceIndex(cached_p.empty() ? "10.144.0.3" : cached_p.c_str());
+    std::string active_host;
+    {
+        std::lock_guard<std::mutex> lk(g_routing_host_mutex);
+        active_host = g_routing_portal_host;
+    }
+    std::string cached_p = detail::ReadCachedPortalIp(active_host);
+    DWORD best_portal_if = 0;
+    if (!cached_p.empty()) {
+        best_portal_if = QueryBestInterfaceIndex(cached_p.c_str());
+    } else if (active_host == "lan.bistu.edu.cn") {
+        best_portal_if = QueryBestInterfaceIndex("10.144.0.3");
+    }
 
     ULONG buf_len = 48 * 1024;
     std::vector<BYTE> buf(buf_len);
@@ -1302,6 +1388,18 @@ NetIdentity GetActiveCampusIdentity() {
     }
 
     if (cands.empty()) {
+        if (g_loopback_test_mode.load()) {
+            result.has_valid_ip = true;
+            result.is_campus_segment = true;
+            result.is_wifi = false;
+            result.if_index = 1;
+            result.ip = "10.153.0.99";
+            result.mac = "001122334455";
+            result.adapter_name = "LoopbackTestNIC";
+            result.adapter_desc = "Loopback Integration Test Adapter";
+            result.fingerprint = "TEST_LOOPBACK";
+            return result;
+        }
         result.fingerprint = "NONE";
         return result;
     }

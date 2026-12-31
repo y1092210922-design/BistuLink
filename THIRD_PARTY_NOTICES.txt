@@ -1,0 +1,18 @@
+BistuLink (信科连) - Third-Party Software Notices
+=================================================
+
+BistuLink is licensed under the MIT License (see LICENSE).
+The compiled Windows executable statically links the following third-party
+component obtained from official Microsoft NuGet distribution:
+
+1. Microsoft Edge WebView2 SDK (Microsoft.Web.WebView2)
+   - Version: 1.0.4443.33 (pinned in scripts/fetch_webview2_sdk.py)
+   - Components used: WebView2.h, WebView2EnvironmentOptions.h,
+     WebView2LoaderStatic.lib (x64)
+   - Copyright: (c) Microsoft Corporation. All rights reserved.
+   - License: Microsoft Software License Terms for Microsoft Edge WebView2 SDK
+     https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4443.33/License
+
+All other networking, cryptography, TLS, DNS, IPC, and UI host facilities rely
+exclusively on standard Windows OS system libraries (Winsock2, Schannel/SSPI,
+WinHTTP, IP Helper, Crypt32/DPAPI, DWM, Shell32, User32).

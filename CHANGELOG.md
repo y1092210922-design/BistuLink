@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to **BistuLink (信科连)** are documented in this file.
+
+## [1.1.1] - 2026-12-31
+
+### Security
+- **[AUD-01] Full-path Captive Portal & DNS poisoning defense**:
+  - Block credential submission when NCSI detects hijacking (`HTTP 200` unexpected page or relative `302`) without a trusted Dr.COM portal URL.
+  - Enforce `HasDrComPortalFingerprint` on **all** portals (both static configured and dynamic 302 portals) before sending credentials or persisting `portal-ip.cache`.
+  - Disable blind fallback to port 80 when Dr.COM fingerprint verification has not passed; enforce `no_redirect = true` on all login/logout requests so malicious gateways cannot 302-forward plaintext credentials.
+- **[AUD-06] Reproducible supply chain**: Pin `Microsoft.Web.WebView2` static SDK version (`1.0.4443.33`) and verify `.nupkg` SHA-256 in `scripts/fetch_webview2_sdk.py`; set top-level `permissions: { contents: read }` in GitHub Actions CI.
+- **[AUD-09] WebView2 origin & navigation lockdown**: Disable `AreHostObjectsAllowed`, intercept `NavigationStarting` (allow `about:blank` only) and `NewWindowRequested`, and verify `get_Source() == "about:blank"` on every `WebMessageReceived`.
+- **[AUD-12 / AUD-15] Memory & log privacy hardening**: Zero sensitive HTTP request buffers and UI message JSON copies via `SecureZeroMemory`; mask standalone/parameter MAC addresses in exported diagnostic logs.
+
+### Fixed
+- **[AUD-02] Manual logout auto-reconnect conflict**: Pause background auto-reconnect immediately after manual logout (`PauseAuthByUser`) and push `已手动注销` state to tray/UI, preventing re-login within 30s.
+- **[AUD-03] Cross-host portal cache leak**: Strict per-host lookup in `ReadCachedPortalIp` (never return another host's IP on miss).
+- **[AUD-04] Duplicate auth on Save**: Consolidate "Save & Connect" into the daemon single-entry check (`UpdateDaemonConfigAndCheck`), eliminating duplicate gateway submissions and UI/tray state desync.
+- **[AUD-07] Physical-NIC strict invariant**: Do not fall back to unbound WinHTTP when a valid physical NIC fails pure HTTP requests, avoiding TUN escape and doubled timeouts.
+- **[AUD-08] Fast interruptible exit / shutdown**: Replace blocking `Sleep` and long `select` calls with shutdown-aware waits so app exit and Windows `WM_ENDSESSION` finish within ~300ms.
+- **[AUD-11] Crash-safe config persistence & tray feedback**: Add `FlushFileBuffers` before atomic replace in `WriteFileAtomicUtf8`; add tray balloon notifications for diagnosis export, autostart errors, and tray-triggered logout.
+- **[AUD-13 / AUD-14] Build & edge-case cleanup**: Remove hardcoded local VS path in `build.bat`/`run_tests.bat`, clear stale `auth_host` on preset/portal URL changes, upgrade compiler warnings to `/W4`, support FQDN trailing-dot and `<=253` length checks in DNS builder, and use dynamic buffer in `GetModuleFileNameW` for `longPathAware`.
+
+### Performance
+- **[AUD-10]** Switch `IsChunkedBodyComplete` to zero-copy incremental $O(N)$ scanning, add in-memory cache for `portal-ip.cache`, and score physical NIC routing using the active configured portal host.
+
+### Testing
+- **[AUD-05]** Add local `127.0.0.1` loopback Mock HTTP integration tests covering NCSI hijacking, DNS poisoning/fingerprint blocking, login 302 refusal, ePortal 4.0→classic POST fallback, deterministic wrong-password circuit breaker, cache domain isolation, DPAPI round-trip/plaintext migration, chunked HTTP parsing, and manual logout pause state.
+
+## [1.1.0] - 2026-12-31
+- Modular C++17 architecture (`common`, `net_engine`, `portal_drcom`, `daemon`, `webview_host`, `tray_app`).
+- Physical-NIC UDP DNS + `IP_UNICAST_IF` + Windows Schannel (SSPI) strict TLS 1.2/1.3 probe.
+- Win11 light/dark adaptive Geist Monochrome UI, Per-Monitor V2 DPI, DPAPI + `OptionalEntropy`, `SecureString`, `RetryMax` circuit breaker, exponential offline backoff, and PE `/GS /guard:cf /CETCOMPAT` hardening.
+
+## [1.0.x] - 2026-12-27 ~ 2026-12-30
+- Initial single-file Win32 + on-demand WebView2 BISTU / Dr.COM campus network daemon.

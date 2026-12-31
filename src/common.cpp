@@ -300,24 +300,27 @@ bool ReadFileBytes(const std::wstring& path, std::string& out) {
     return true;
 }
 
-bool WriteFileUtf8(const std::wstring& path, const std::string& content) {
+bool WriteFileUtf8(const std::wstring& path, const std::string& content, bool flush_to_disk) {
     HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
                             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     BOOL ok = WriteFile(hf, content.data(), static_cast<DWORD>(content.size()), &written, nullptr);
+    if (ok && written == content.size() && flush_to_disk) {
+        FlushFileBuffers(hf);
+    }
     CloseHandle(hf);
     return ok && written == content.size();
 }
 
 bool WriteFileAtomicUtf8(const std::wstring& path, const std::string& content) {
     std::wstring tmp = path + L".tmp";
-    if (!WriteFileUtf8(tmp, content)) return false;
+    if (!WriteFileUtf8(tmp, content, true)) return false;
     if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return true;
     }
     DeleteFileW(tmp.c_str());
-    return WriteFileUtf8(path, content);
+    return WriteFileUtf8(path, content, true);
 }
 
 bool ParseJsonpObject(const std::string& text, std::map<std::string, std::string>& kv) {
@@ -565,12 +568,73 @@ std::string SanitizeLogLineForExport(const std::string& line, const std::string&
             pos = val_start + 6;
         }
     }
+    // 脱敏 URL 参数中的连续 12 位 MAC（如 wlan_user_mac=ACF23CF2AF27）
+    {
+        static const char* kMacParams[] = {"wlan_user_mac=", "mac="};
+        for (const char* key : kMacParams) {
+            std::string low = detail::ToLowerAscii(safe);
+            size_t pos = 0;
+            while ((pos = low.find(key, pos)) != std::string::npos) {
+                size_t vs = pos + std::strlen(key);
+                size_t ve = vs;
+                while (ve < safe.size() && (std::isxdigit(static_cast<unsigned char>(safe[ve])) ||
+                                            safe[ve] == ':' || safe[ve] == '-')) {
+                    ++ve;
+                }
+                if (ve - vs >= 12) {
+                    std::string masked = MaskMac(safe.substr(vs, ve - vs));
+                    safe.replace(vs, ve - vs, masked);
+                    low = detail::ToLowerAscii(safe);
+                    pos = vs + masked.size();
+                } else {
+                    pos = ve;
+                }
+            }
+        }
+    }
+    // 脱敏日志正文中独立出现的冒号/短横线分隔 MAC 地址（XX:XX:XX:XX:XX:XX 或 XX-XX-XX-XX-XX-XX）
+    auto is_hex = [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; };
+    for (size_t i = 0; i + 17 <= safe.size(); ++i) {
+        char sep = safe[i + 2];
+        if (sep != ':' && sep != '-') continue;
+        if (i > 0 && is_hex(safe[i - 1])) continue;
+        if (i + 17 < safe.size() && is_hex(safe[i + 17])) continue;
+        bool match = true;
+        for (size_t k = 0; k < 17; ++k) {
+            if ((k + 1) % 3 == 0) {
+                if (safe[i + k] != sep) { match = false; break; }
+            } else {
+                if (!is_hex(safe[i + k])) { match = false; break; }
+            }
+        }
+        if (match) {
+            std::string masked = MaskMac(safe.substr(i, 17));
+            safe.replace(i, 17, masked);
+            i += masked.size() - 1;
+        }
+    }
     return safe;
 }
 
 void InitCorePaths() {
-    wchar_t exe_buf[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    // 匹配 manifest 中的 longPathAware：动态扩容读取完整可执行文件路径
+    std::wstring exe_buf(MAX_PATH, L'\0');
+    while (true) {
+        DWORD copied = GetModuleFileNameW(nullptr, &exe_buf[0], static_cast<DWORD>(exe_buf.size()));
+        if (copied == 0) {
+            exe_buf.clear();
+            break;
+        }
+        if (copied < exe_buf.size() - 1) {
+            exe_buf.resize(copied);
+            break;
+        }
+        if (exe_buf.size() >= 32768) {
+            exe_buf.resize(copied);
+            break;
+        }
+        exe_buf.resize(exe_buf.size() * 2);
+    }
     detail::g_exe_path = exe_buf;
 
     wchar_t appdata[MAX_PATH]{};
@@ -587,6 +651,17 @@ void InitCorePaths() {
     detail::g_log_old_path = detail::g_data_dir + L"\\bistulink.log.old";
     detail::g_cache_path = detail::g_data_dir + L"\\portal-ip.cache";
 }
+
+namespace detail {
+void SetCorePathsForTest(const std::wstring& data_dir) {
+    g_data_dir = data_dir;
+    CreateDirectoryW(g_data_dir.c_str(), nullptr);
+    g_config_path = g_data_dir + L"\\config.json";
+    g_log_path = g_data_dir + L"\\bistulink.log";
+    g_log_old_path = g_data_dir + L"\\bistulink.log.old";
+    g_cache_path = g_data_dir + L"\\portal-ip.cache";
+}
+} // namespace detail
 
 std::wstring GetDataDir() { return detail::g_data_dir; }
 std::wstring GetLogPath() { return detail::g_log_path; }

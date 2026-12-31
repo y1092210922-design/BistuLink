@@ -88,6 +88,61 @@ private:
     Fn fn_;
 };
 
+class NavStartingHandler final : public ICoreWebView2NavigationStartingEventHandler {
+public:
+    using Fn = std::function<HRESULT(ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*)>;
+    explicit NavStartingHandler(Fn fn) : ref_(1), fn_(std::move(fn)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2NavigationStartingEventHandler) {
+            *ppv = this; AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1) + 1); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = static_cast<ULONG>(ref_.fetch_sub(1) - 1);
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) override {
+        return fn_(sender, args);
+    }
+private:
+    std::atomic<long> ref_;
+    Fn fn_;
+};
+
+class NewWindowHandler final : public ICoreWebView2NewWindowRequestedEventHandler {
+public:
+    using Fn = std::function<HRESULT(ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs*)>;
+    explicit NewWindowHandler(Fn fn) : ref_(1), fn_(std::move(fn)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2NewWindowRequestedEventHandler) {
+            *ppv = this; AddRef(); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(ref_.fetch_add(1) + 1); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG n = static_cast<ULONG>(ref_.fetch_sub(1) - 1);
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender, ICoreWebView2NewWindowRequestedEventArgs* args) override {
+        return fn_(sender, args);
+    }
+private:
+    std::atomic<long> ref_;
+    Fn fn_;
+};
+
+bool IsAllowedInternalOrigin(const wchar_t* uri_w) {
+    if (!uri_w) return false;
+    return _wcsicmp(uri_w, L"about:blank") == 0;
+}
+
 void ApplyControllerBackground(ICoreWebView2Controller* ctrl, bool dark_mode) {
     if (!ctrl) return;
     ICoreWebView2Controller2* ctrl2 = nullptr;
@@ -107,7 +162,11 @@ struct WebViewHost::Impl {
     ICoreWebView2Controller* controller = nullptr;
     ICoreWebView2* webview = nullptr;
     EventRegistrationToken msg_token{};
+    EventRegistrationToken nav_token{};
+    EventRegistrationToken new_win_token{};
     bool has_msg_token = false;
+    bool has_nav_token = false;
+    bool has_new_win_token = false;
     bool dark_mode = false;
     std::atomic<bool> destroyed{false};
     WebMessageCallback on_message;
@@ -167,7 +226,7 @@ bool WebViewHost::Attach(HWND parent_hwnd,
             }
             impl2->webview = wv;
 
-            // 锁定设置窗行为：禁右键菜单、禁缩放与开发者快捷键，像真正的原生桌面软件
+            // 锁定设置窗行为：禁右键菜单、禁缩放、禁开发者快捷键、禁宿主对象暴露，像真正的原生桌面软件
             ICoreWebView2Settings* settings = nullptr;
             if (SUCCEEDED(wv->get_Settings(&settings)) && settings) {
                 settings->put_AreDefaultContextMenusEnabled(FALSE);
@@ -175,6 +234,7 @@ bool WebViewHost::Attach(HWND parent_hwnd,
                 settings->put_IsStatusBarEnabled(FALSE);
                 settings->put_IsZoomControlEnabled(FALSE);
                 settings->put_AreDefaultScriptDialogsEnabled(FALSE);
+                settings->put_AreHostObjectsAllowed(FALSE);
                 settings->Release();
             }
 
@@ -185,14 +245,56 @@ bool WebViewHost::Attach(HWND parent_hwnd,
             ctrl->put_Bounds(rc);
             ctrl->put_IsVisible(TRUE);
 
+            // 锁定导航与弹窗 [AUD-09]：仅放行内嵌页面 about:blank，阻止拖放本地 HTML 或跳转外部 URL
+            auto* nav_cb = new NavStartingHandler([weak_impl](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                auto impl3 = weak_impl.lock();
+                if (!impl3 || impl3->destroyed.load() || !args) return S_OK;
+                LPWSTR uri_w = nullptr;
+                bool allowed = false;
+                if (SUCCEEDED(args->get_Uri(&uri_w)) && uri_w) {
+                    allowed = IsAllowedInternalOrigin(uri_w);
+                    CoTaskMemFree(uri_w);
+                }
+                if (!allowed) {
+                    args->put_Cancel(TRUE);
+                }
+                return S_OK;
+            });
+            if (SUCCEEDED(wv->add_NavigationStarting(nav_cb, &impl2->nav_token))) {
+                impl2->has_nav_token = true;
+            }
+            nav_cb->Release();
+
+            auto* new_win_cb = new NewWindowHandler([weak_impl](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                auto impl3 = weak_impl.lock();
+                if (!impl3 || impl3->destroyed.load() || !args) return S_OK;
+                args->put_Handled(TRUE);
+                return S_OK;
+            });
+            if (SUCCEEDED(wv->add_NewWindowRequested(new_win_cb, &impl2->new_win_token))) {
+                impl2->has_new_win_token = true;
+            }
+            new_win_cb->Release();
+
             auto* msg_cb = new WebMsgHandler([weak_impl](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
                 auto impl3 = weak_impl.lock();
                 if (!impl3 || impl3->destroyed.load() || !args) return S_OK;
+                LPWSTR src_w = nullptr;
+                bool src_ok = false;
+                if (SUCCEEDED(args->get_Source(&src_w)) && src_w) {
+                    src_ok = IsAllowedInternalOrigin(src_w);
+                    CoTaskMemFree(src_w);
+                }
+                if (!src_ok) return S_OK;
+
                 LPWSTR json_w = nullptr;
                 if (SUCCEEDED(args->get_WebMessageAsJson(&json_w)) && json_w) {
                     std::string json_u8 = WideToUtf8(json_w);
+                    size_t wlen = wcslen(json_w);
+                    if (wlen > 0) SecureZeroMemory(json_w, wlen * sizeof(wchar_t));
                     CoTaskMemFree(json_w);
                     if (impl3->on_message) impl3->on_message(json_u8);
+                    if (!json_u8.empty()) SecureZeroMemory(&json_u8[0], json_u8.size());
                 }
                 return S_OK;
             });
@@ -249,6 +351,14 @@ void WebViewHost::Destroy() {
         if (impl_->has_msg_token) {
             impl_->webview->remove_WebMessageReceived(impl_->msg_token);
             impl_->has_msg_token = false;
+        }
+        if (impl_->has_nav_token) {
+            impl_->webview->remove_NavigationStarting(impl_->nav_token);
+            impl_->has_nav_token = false;
+        }
+        if (impl_->has_new_win_token) {
+            impl_->webview->remove_NewWindowRequested(impl_->new_win_token);
+            impl_->has_new_win_token = false;
         }
         impl_->webview->Release();
         impl_->webview = nullptr;

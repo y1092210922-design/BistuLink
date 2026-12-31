@@ -833,7 +833,7 @@
       <span>关闭窗口后自动缩入右下角托盘守护（~3 MB）</span>
       <span class="cn-footer-right">
         <button id="btnFooterStar" class="cn-star-pill" type="button" title="在 GitHub 上给项目点个 Star">☆ Star 开源</button>
-        <span id="verLabel">v1.1.0</span>
+        <span id="verLabel">v1.1.1</span>
       </span>
     </footer>
   </div>
@@ -929,11 +929,17 @@
     const alertBanner = document.getElementById("alertBanner");
     const alertText = document.getElementById("alertText");
     const alertBtn = document.getElementById("btnAlertAction");
-    if (msg.untrustedPortalHost) {
+    if (msg.untrustedPortalHost && msg.untrustedPortalUrl) {
       state.untrustedHost = msg.untrustedPortalHost;
       state.alertActionMode = "trust";
       alertText.textContent = "已拦截陌生认证门户 " + msg.untrustedPortalHost + "，防止密码外泄。如确认是本校门户可信任加入白名单。";
       alertBtn.textContent = "信任此门户";
+      alertBanner.classList.add("show");
+    } else if (msg.untrustedPortalHost) {
+      state.untrustedHost = "";
+      state.alertActionMode = "resume";
+      alertText.textContent = msg.authPauseReason || "检测到未知公共热点劫持，已拦截凭据提交。连回校园网后可重新检测。";
+      alertBtn.textContent = "重新检测";
       alertBanner.classList.add("show");
     } else if (msg.authPaused) {
       state.untrustedHost = "";

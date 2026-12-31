@@ -13,7 +13,7 @@ if exist "%VSWHERE%" (
 )
 if not defined VCVARS if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 if not defined VCVARS if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
-if not defined VCVARS if exist "E:\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=E:\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS if defined VCTOOLS_INSTALL_DIR if exist "%VCTOOLS_INSTALL_DIR%\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%VCTOOLS_INSTALL_DIR%\VC\Auxiliary\Build\vcvars64.bat"
 
 if not defined VCVARS (
   echo [ERROR] vcvars64.bat not found.
@@ -25,8 +25,8 @@ if errorlevel 1 exit /b 1
 
 if not exist "%OBJDIR%" mkdir "%OBJDIR%"
 
-echo [TEST] Compiling BistuLink unit test suite...
-cl /nologo /O2 /MT /std:c++17 /DUNICODE /D_UNICODE /utf-8 /EHsc /GS /W3 ^
+echo [TEST] Compiling BistuLink unit and integration test suite...
+cl /nologo /O2 /MT /std:c++17 /DUNICODE /D_UNICODE /utf-8 /EHsc /GS /W4 ^
   /Fo"%OBJDIR%\\" ^
   "%ROOT%src\common.cpp" "%ROOT%src\net_engine.cpp" "%ROOT%src\portal_drcom.cpp" "%ROOT%src\daemon.cpp" ^
   "%ROOT%tests\test_core.cpp" ^
