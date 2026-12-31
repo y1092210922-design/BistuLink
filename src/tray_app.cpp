@@ -625,7 +625,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         LoadConfig(g_cfg);
     }
 
-    WriteLog("BistuLink v1.0.2 启动（纯原生托盘 + 自动重建 + HTTPS 强校验 + Geist 界面）。");
+    WriteLog("BistuLink v1.0.3 启动（纯原生托盘 + 自动重建 + 离线快探 + HTTPS 强校验 + Geist 界面）。");
 
     StartDaemon(g_cfg, [](const RuntimeSnapshot&) {
         if (g_hHiddenWnd && IsWindow(g_hHiddenWnd)) {

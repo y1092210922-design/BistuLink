@@ -451,7 +451,7 @@ HttpResult InvokeDirectHttp(const std::string& url,
     ParsedUrl pu = ParseUrl(url);
     if (!pu.valid) { res.error = "Invalid URL"; return res; }
 
-    HINTERNET hSession = WinHttpOpen(L"BistuLink/1.0.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"BistuLink/1.0.3", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) { res.error = "WinHttpOpen failed"; return res; }
     WinHttpSetTimeouts(hSession, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
@@ -1405,6 +1405,20 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login) {
     std::string cb = "cb" + std::to_string(1000 + (GetTickCount() % 8999));
     std::string hdr = auth.used_cache ? BuildHostHeader(auth.host, "http", auth.port) : "";
 
+    static std::atomic<int> s_hijack_after_ok_streak{0};
+    if (s_hijack_after_ok_streak.load() >= 2) {
+        WriteLog("连续检测到网关口头成功但外网仍受限，先尝试注销残留会话再重新认证。", "WARN");
+        std::string lq = "callback=" + cb +
+                         "&login_method=1&user_account=drcom&user_password=123"
+                         "&wlan_user_ip=" + UrlEncode(nic.ip) +
+                         "&wlan_user_mac=" + nic.mac +
+                         "&wlan_vlan_id=0&wlan_ac_ip=&wlan_ac_name=&jsVersion=4.X";
+        std::string logout_url = BuildEndpointUrl("http", auth.connect_host, auth.port, "/eportal/portal/logout?" + lq);
+        (void)InvokeDirectHttp(logout_url, "GET", "", "", cfg.portal_url, hdr, 5000, false);
+        Sleep(600);
+        s_hijack_after_ok_streak.store(0);
+    }
+
     std::string q = "user_account=" + UrlEncode(user) +
                     "&user_password=" + UrlEncode(cfg.password) +
                     "&wlan_user_ip=" + UrlEncode(nic.ip) +
@@ -1458,6 +1472,7 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login) {
     for (DWORD delay_ms : kVerifyDelaysMs) {
         Sleep(delay_ms);
         if (TestOnline(cfg, 3500, 4500, &post_err)) {
+            s_hijack_after_ok_streak.store(0);
             ar.ok = true;
             ar.message = "认证成功 · " + nic.adapter_name + " (" + nic.ip + ") HTTPS 直连已放行。";
             WriteLog(ar.message);
@@ -1466,11 +1481,15 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login) {
     }
 
     ar.ok = false;
-    if (!msg.empty()) {
+    if (code == 1 || GetPortalState(cfg).online) {
+        s_hijack_after_ok_streak.fetch_add(1);
+        ar.message = "网关已接受认证，但外网仍受限（可能欠费或计费同步中：" +
+                     (post_err.empty() ? "HTTPS 尚未放行" : post_err) + "）。";
+    } else if (!msg.empty()) {
+        s_hijack_after_ok_streak.store(0);
         ar.message = "认证未通过：" + msg;
-    } else if (code == 1 || GetPortalState(cfg).online) {
-        ar.message = "认证已提交，但 HTTPS 直连仍受限（" + (post_err.empty() ? "网关尚未放行" : post_err) + "）。";
     } else {
+        s_hijack_after_ok_streak.store(0);
         ar.message = "认证未通过：" + FormatResponsePreview(html, 80);
     }
     WriteLog(ar.message, "ERROR");
@@ -1480,7 +1499,7 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login) {
 ActionResult ExportMaskedDiagnosis(const Config& cfg, const RuntimeSnapshot& snap, std::string& out_report_path) {
     ActionResult ar;
     std::ostringstream oss;
-    oss << "=== BistuLink 脱敏诊断报告 (v1.0.2) ===\r\n"
+    oss << "=== BistuLink 脱敏诊断报告 (v1.0.3) ===\r\n"
         << "Preset: " << cfg.preset << "\r\n"
         << "Account(Masked): " << MaskUsername(cfg.username) << " | Service: " << cfg.service
         << " | Suffix: " << cfg.suffix << " | PasswordLen: " << cfg.password.size() << "\r\n"
@@ -1585,8 +1604,10 @@ void DaemonThreadMain() {
         PublishSnapshot(snap);
     }
 
+    constexpr ULONGLONG kOfflineFastPollMs = 8000ULL;
     ULONGLONG poll_ms = static_cast<ULONGLONG>(std::max(10, cfg.interval_sec)) * 1000ULL;
-    ULONGLONG next_poll = GetTickCount64() + poll_ms;
+    ULONGLONG next_poll = GetTickCount64() + (snap.state == ConnState::Online ? poll_ms : kOfflineFastPollMs);
+    ULONGLONG next_login_retry = (snap.state == ConnState::Online) ? 0ULL : (GetTickCount64() + 30000ULL);
     ULONGLONG handled_tick = g_last_net_change_tick.load();
 
     while (g_daemon_running.load()) {
@@ -1614,7 +1635,8 @@ void DaemonThreadMain() {
             snap.state_text = ar.ok ? "已在线" : "未连接";
             snap.last_action = ar.message;
             PublishSnapshot(snap);
-            next_poll = GetTickCount64() + poll_ms;
+            next_login_retry = ar.ok ? 0ULL : (GetTickCount64() + 30000ULL);
+            next_poll = GetTickCount64() + (ar.ok ? poll_ms : kOfflineFastPollMs);
             continue;
         }
 
@@ -1673,21 +1695,24 @@ void DaemonThreadMain() {
                 snap.state_text = ar.ok ? "已在线" : "未连接";
                 snap.last_action = ar.message;
                 PublishSnapshot(snap);
-                next_poll = GetTickCount64() + (ar.ok ? poll_ms : 30000ULL);
+                next_login_retry = ar.ok ? 0ULL : (GetTickCount64() + 30000ULL);
+                next_poll = GetTickCount64() + (ar.ok ? poll_ms : kOfflineFastPollMs);
             } else {
                 snap.state = ConnState::Offline;
                 snap.state_text = "未认证";
                 snap.last_action = cur.adapter_name + " 无法上网";
                 PublishSnapshot(snap);
-                next_poll = GetTickCount64() + poll_ms;
+                next_poll = GetTickCount64() + kOfflineFastPollMs;
             }
             continue;
         }
 
-        // 3. 常规空闲巡检（兜底服务器静默踢下线）
+        // 3. 常规空闲巡检 + 离线 8 秒快探（充值恢复秒翻绿，重登仍保持 30 秒节流）
         if (now >= next_poll) {
-            next_poll = now + poll_ms;
-            if (!cur.has_valid_ip) continue;
+            if (!cur.has_valid_ip) {
+                next_poll = now + poll_ms;
+                continue;
+            }
 
             std::string poll_err;
             if (TestOnline(cfg, 4000, 5000, &poll_err)) {
@@ -1696,9 +1721,30 @@ void DaemonThreadMain() {
                     snap.state_text = "已在线";
                     snap.last_action = "网络已恢复在线";
                     PublishSnapshot(snap);
+                    WriteLog("检测到外网 HTTPS 直连已恢复在线。");
+                }
+                next_login_retry = 0ULL;
+                next_poll = GetTickCount64() + poll_ms;
+            } else if (snap.state != ConnState::Online) {
+                // 离线态快探未恢复：仅到达 30 秒登录节流点时再重试提交认证
+                if (cfg.auto_reconnect && cfg.has_saved_config && GetTickCount64() >= next_login_retry) {
+                    WriteLog("离线周期重试：HTTPS 直连仍受限（" + poll_err + "），重新尝试认证。", "WARN");
+                    snap.state = ConnState::Reconnecting;
+                    snap.state_text = "重连中…";
+                    snap.last_action = "检测到 HTTPS 直连仍受限，重新尝试认证";
+                    PublishSnapshot(snap);
+                    ActionResult ar = CheckOrConnectOnce(cfg, false);
+                    snap.state = ar.ok ? ConnState::Online : ConnState::Offline;
+                    snap.state_text = ar.ok ? "已在线" : "未连接";
+                    snap.last_action = ar.message;
+                    PublishSnapshot(snap);
+                    next_login_retry = ar.ok ? 0ULL : (GetTickCount64() + 30000ULL);
+                    next_poll = GetTickCount64() + (ar.ok ? poll_ms : kOfflineFastPollMs);
+                } else {
+                    next_poll = GetTickCount64() + kOfflineFastPollMs;
                 }
             } else {
-                // 二次复检防偶发抖动
+                // 在线态偶发抖动二次复检
                 Sleep(2000);
                 if (!g_daemon_running.load()) break;
                 if (!TestOnline(cfg, 4000, 5000, &poll_err)) {
@@ -1713,13 +1759,17 @@ void DaemonThreadMain() {
                         snap.state_text = ar.ok ? "已在线" : "未连接";
                         snap.last_action = ar.message;
                         PublishSnapshot(snap);
-                        next_poll = GetTickCount64() + (ar.ok ? poll_ms : 30000ULL);
+                        next_login_retry = ar.ok ? 0ULL : (GetTickCount64() + 30000ULL);
+                        next_poll = GetTickCount64() + (ar.ok ? poll_ms : kOfflineFastPollMs);
                     } else {
                         snap.state = ConnState::Offline;
                         snap.state_text = "未连接";
                         snap.last_action = "当前出口无法上网";
                         PublishSnapshot(snap);
+                        next_poll = GetTickCount64() + kOfflineFastPollMs;
                     }
+                } else {
+                    next_poll = GetTickCount64() + poll_ms;
                 }
             }
         }
