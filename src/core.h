@@ -13,8 +13,8 @@
 #include <utility>
 #include <vector>
 
-#define BISTULINK_VERSION_STR "1.2.0"
-#define BISTULINK_VERSION_WSTR L"1.2.0"
+#define BISTULINK_VERSION_STR "1.2.1"
+#define BISTULINK_VERSION_WSTR L"1.2.1"
 
 namespace bistulink {
 
@@ -96,6 +96,7 @@ struct Config {
     int retry_max = 5;
     bool auto_reconnect = true;
     bool auto_start = true;            // synced with HKCU\...\Run
+    bool hide_tray_icon = false;       // 持久化隐藏托盘状态（双击程序可自动唤回）
     bool has_saved_config = false;
 
     std::string EffectiveLoginUser() const;
@@ -111,6 +112,7 @@ struct NetIdentity {
     std::string mac;
     std::string adapter_name;
     std::string adapter_desc;
+    std::string ssid;                  // 仅 Wi-Fi 物理口安全读取，用于展示与日志，不作拦截条件
     std::vector<std::string> dns_servers;
     std::string fingerprint;
 };
@@ -194,8 +196,13 @@ bool LoadConfig(Config& cfg);
 bool SaveConfig(const Config& cfg, std::string& err_msg);
 bool IsAutoStartEnabled();
 bool SetAutoStartEnabled(bool enable, std::string& err_msg);
+std::wstring ExtractAutoStartExePath(const std::wstring& cmd);
+bool ShouldSyncAutoStartRegistry(const std::wstring& reg_cmd, const std::wstring& current_exe);
+bool SyncAutoStartPathIfMoved(bool* out_updated = nullptr);
 
 // Network & Campus Auth Engine
+bool FlushSystemDnsCache();
+std::string SanitizeSsidBytes(const uint8_t* data, size_t len);
 NetIdentity GetActiveCampusIdentity();
 bool TestOnline(const Config& cfg, int t1_ms = 3500, int t2_ms = 4500,
                 std::string* out_reason = nullptr, NcsiProbeResult* out_ncsi = nullptr);

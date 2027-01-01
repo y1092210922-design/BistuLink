@@ -284,7 +284,8 @@ bool WebViewHost::Attach(HWND parent_hwnd,
             RECT rc{};
             GetClientRect(impl2->hwnd, &rc);
             ctrl->put_Bounds(rc);
-            ctrl->put_IsVisible(TRUE);
+            // 先保持隐藏，让 Win32 原生 GDI 居中三角 Logo 过渡画面 0ms 呈现，待 NavigationCompleted 再无缝切入
+            ctrl->put_IsVisible(FALSE);
 
             // 一次性初始化导航锁：仅允许启动时宿主触发的 NavigateToString (about:blank / data:text/html)，
             // 首次 NavigationCompleted 后彻底锁死，杜绝一切外部跳转或拖放 HTML
@@ -315,6 +316,9 @@ bool WebViewHost::Attach(HWND parent_hwnd,
                 auto impl3 = weak_impl.lock();
                 if (!impl3 || impl3->destroyed.load()) return S_OK;
                 impl3->allow_initial_nav.store(false);
+                if (impl3->controller) {
+                    impl3->controller->put_IsVisible(TRUE);
+                }
                 return S_OK;
             });
             if (SUCCEEDED(wv->add_NavigationCompleted(nav_done_cb, &impl2->nav_done_token))) {

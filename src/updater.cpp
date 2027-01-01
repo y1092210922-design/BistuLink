@@ -24,10 +24,11 @@ constexpr char kProdUpdatePubKeyXYHex[] =
     "89cfef4ea130e97956665498ff48bf73559acaf7b8abeb90ffa6b19ac28c8365"
     "13674f1eb63a58cbb3e0ab870e10a3383c5f40499e0deeab3ee9f3a498d701ba";
 
-// 多源回退清单地址（全部走 HTTPS 严格校验证书 + 内置 ECDSA 公钥验签，防镜像篡改）
+// 多源回退清单地址（优先走校园网直连友好的 jsDelivr 镜像，同时可查公开每日活跃命中数；
+// 全部走 HTTPS 严格校验证书 + 内置 ECDSA 公钥验签，防镜像篡改）
 constexpr const char* kManifestUrls[] = {
-    "https://raw.githubusercontent.com/y1092210922-design/BistuLink/main/update-manifest.json",
     "https://cdn.jsdelivr.net/gh/y1092210922-design/BistuLink@main/update-manifest.json",
+    "https://raw.githubusercontent.com/y1092210922-design/BistuLink/main/update-manifest.json",
     "https://github.com/y1092210922-design/BistuLink/releases/latest/download/update-manifest.json"
 };
 

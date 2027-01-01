@@ -609,6 +609,68 @@ void TestUpdaterCryptoAndManifest(const std::wstring& test_dir) {
           "Ignored update version persists across reads");
 }
 
+void TestSsidSanitizationAndHideTrayPersistence(const std::wstring& test_dir) {
+    detail::SetCorePathsForTest(test_dir);
+
+    const char* s1 = "BISTU-5G";
+    Check(SanitizeSsidBytes(reinterpret_cast<const uint8_t*>(s1), std::strlen(s1)) == "BISTU-5G",
+          "SSID sanitize preserves ASCII SSID");
+
+    const char* s2 = "北信科校园网";
+    Check(SanitizeSsidBytes(reinterpret_cast<const uint8_t*>(s2), std::strlen(s2)) == "北信科校园网",
+          "SSID sanitize preserves UTF-8 Chinese SSID");
+
+    const uint8_t gbk_bistu[] = {0xB1, 0xB1, 0xD0, 0xC5, 0xBF, 0xC6}; // "北信科" in GBK
+    Check(SanitizeSsidBytes(gbk_bistu, sizeof(gbk_bistu)) == "北信科",
+          "SSID sanitize converts legacy GBK SSID to UTF-8");
+
+    const uint8_t dirty[] = {'B', 'I', 'S', 'T', 'U', 0x01, '\r', '\n', 0x00, 0x00};
+    Check(SanitizeSsidBytes(dirty, sizeof(dirty)) == "BISTU",
+          "SSID sanitize strips control chars and trailing NULs");
+
+    std::string over40(40, 'A');
+    Check(SanitizeSsidBytes(reinterpret_cast<const uint8_t*>(over40.data()), over40.size()).size() == 32,
+          "SSID sanitize clamps length to 32 bytes (802.11 limit)");
+
+    Check(SanitizeSsidBytes(nullptr, 0).empty(), "SSID sanitize handles null/empty safely");
+
+    Config cfg;
+    cfg.username = "2025010001";
+    cfg.password = "Secret123";
+    cfg.hide_tray_icon = true;
+    std::string err;
+    Check(SaveConfig(cfg, err), "SaveConfig with HideTrayIcon=true succeeds");
+    Config loaded;
+    Check(LoadConfig(loaded) && loaded.hide_tray_icon, "LoadConfig restores HideTrayIcon=true");
+
+    cfg.hide_tray_icon = false;
+    Check(SaveConfig(cfg, err) && LoadConfig(loaded) && !loaded.hide_tray_icon,
+          "LoadConfig restores HideTrayIcon=false");
+
+    Check(FlushSystemDnsCache(), "Dynamic dnsapi.dll DnsFlushResolverCache executes cleanly");
+
+    // 开机自启路径解析与防劫持纠偏逻辑（纯文件检测，零注册表副作用）
+    Check(ExtractAutoStartExePath(L"\"C:\\Users\\Alice\\Desktop\\BistuLink.exe\" --minimized") ==
+              L"C:\\Users\\Alice\\Desktop\\BistuLink.exe",
+          "ExtractAutoStartExePath parses quoted command with args");
+    Check(ExtractAutoStartExePath(L"C:\\Program Files\\BistuLink\\BistuLink.exe --minimized") ==
+              L"C:\\Program Files\\BistuLink\\BistuLink.exe",
+          "ExtractAutoStartExePath parses unquoted path containing spaces");
+    Check(ExtractAutoStartExePath(L"  \"D:\\Tools\\BistuLink.exe\"  ") == L"D:\\Tools\\BistuLink.exe",
+          "ExtractAutoStartExePath trims surrounding whitespace");
+
+    std::wstring existing_old = test_dir + L"\\permanent_bistulink.exe";
+    std::wstring secondary_copy = test_dir + L"\\downloads_copy.exe";
+    std::wstring missing_old = test_dir + L"\\moved_away_bistulink.exe";
+    detail::WriteFileAtomicUtf8(existing_old, "placeholder");
+    Check(!ShouldSyncAutoStartRegistry(L"\"" + existing_old + L"\" --minimized", existing_old),
+          "ShouldSyncAutoStartRegistry skips when path already matches");
+    Check(!ShouldSyncAutoStartRegistry(L"\"" + existing_old + L"\" --minimized", secondary_copy),
+          "ShouldSyncAutoStartRegistry does NOT hijack valid existing permanent target");
+    Check(ShouldSyncAutoStartRegistry(L"\"" + missing_old + L"\" --minimized", secondary_copy),
+          "ShouldSyncAutoStartRegistry heals registry when old target was moved or deleted");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -627,6 +689,7 @@ int main(int argc, char** argv) {
     TestPortalCacheIsolationAndDpapiPersistence(test_dir);
     TestLoopbackIntegrationFlows(test_dir);
     TestUpdaterCryptoAndManifest(test_dir);
+    TestSsidSanitizationAndHideTrayPersistence(test_dir);
     RemoveTempTestDir(test_dir);
 
     // 可选只读在线探针自检（传入 --live-probe 时验证物理口 UDP DNS + Schannel TLS，绝不断网）
@@ -637,7 +700,9 @@ int main(int argc, char** argv) {
     if (run_live) {
         InitCorePaths();
         NetIdentity nic = GetActiveCampusIdentity();
-        std::cout << "[LIVE] Active NIC: " << nic.adapter_name << " IP=" << nic.ip
+        std::cout << "[LIVE] Active NIC: " << nic.adapter_name
+                  << " SSID=" << (nic.ssid.empty() ? "(none)" : nic.ssid)
+                  << " IP=" << nic.ip
                   << " ifIndex=" << nic.if_index << " DNS count=" << nic.dns_servers.size() << "\n";
         Config cfg;
         std::string reason;

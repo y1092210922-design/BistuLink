@@ -2,6 +2,23 @@
 
 All notable changes to **BistuLink (信科连)** are documented in this file.
 
+## [1.2.1] - 2027-01-01
+
+### Added
+- **Native Geist Monochrome Tray Popover (`src/tray_app.cpp`)**: Replaced legacy Win32 `TrackPopupMenu` and `MessageBoxW` dialogs with a double-buffered GDI popover (Win11 rounded corners, light/dark adaptive, 0ms open, zero WebView2 memory), streamlined to 6 actions with inline confirmation for Hide Tray and Logout, and automatic system tray tooltip suppression while open.
+- **One-time Post-Update "What's New" Card (`ui/index.html`, `src/tray_app.cpp`)**: Shown once upon `--cleanup-old` restart after an in-place update.
+- **0ms Native Win32 Splash Backdrop (`src/tray_app.cpp`, `src/webview_host.cpp`)**: Renders a DPI-aware Geist grid + anti-aliased logo immediately on window open and reveals WebView2 seamlessly on `NavigationCompleted`.
+- **Wi-Fi Network Name Display (`src/net_engine.cpp`, `ui/index.html`)**: Resolves active Wi-Fi network name by matching physical NIC `AdapterId` GUID via native COM `INetworkListManager` (60s TTL cache keyed on `(if_index, ip)`), without invoking `wlanapi.dll`.
+- **DNS Cache Flush & Route-Debounce Cap (`src/net_engine.cpp`, `src/portal_drcom.cpp`, `src/daemon.cpp`)**: Dynamically calls `dnsapi.dll!DnsFlushResolverCache` after login/reconnect and caps kernel route-change debounce at 4s.
+- **Auto-Start Self-Healing & Persistent Hide-Tray (`src/daemon.cpp`, `src/tray_app.cpp`)**: Automatically repairs `HKCU\...\Run` only when the previous target executable no longer exists (preventing secondary copies from hijacking a valid path); persists `HideTrayIcon` across `--minimized` reboots.
+
+### Changed
+- **Memory Reclamation on Window Close**: Runs `CoFreeUnusedLibrariesEx`, `HeapCompact`, and `SetProcessWorkingSetSize(-1, -1)` immediately and 1.5s after WebView2 teardown (~2–3 MB steady-state private working set, 0 WebView2 child processes).
+- **Updater Mirror Priority (`src/updater.cpp`)**: Prioritizes `cdn.jsdelivr.net` for `update-manifest.json` with `raw.githubusercontent.com` and GitHub Releases as fallbacks (still enforced by ECDSA P-256 + SHA-256 verification).
+
+### Testing
+- Expanded automated suite to **105 passing checks** (103 offline + 2 live physical NIC probes), compiled cleanly under MSVC `/W4` with 0 warnings.
+
 ## [1.2.0] - 2026-12-31
 
 ### Fixed

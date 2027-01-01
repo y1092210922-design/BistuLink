@@ -321,7 +321,11 @@ void DaemonThreadMain() {
         ULONGLONG latest = g_last_net_change_tick.load();
         bool kernel_changed = (latest != handled_tick);
         if (kernel_changed) {
-            while (g_daemon_running.load() && (GetTickCount64() - g_last_net_change_tick.load() < 1500ULL)) {
+            // 路由防抖 1.5s + 最多等待 4s 上限，防止关代理/多网卡路由持续抖动无限推迟探测
+            ULONGLONG debounce_start = GetTickCount64();
+            while (g_daemon_running.load() &&
+                   (GetTickCount64() - g_last_net_change_tick.load() < 1500ULL) &&
+                   (GetTickCount64() - debounce_start < 4000ULL)) {
                 if (!detail::InterruptibleSleepMs(200)) break;
             }
             handled_tick = g_last_net_change_tick.load();
@@ -333,7 +337,7 @@ void DaemonThreadMain() {
         bool fp_changed = (cur.fingerprint != last_nic.fingerprint);
 
         if (resumed || kernel_changed || fp_changed) {
-            bool switched = (cur.if_index != last_nic.if_index || cur.ip != last_nic.ip);
+            bool switched = (cur.if_index != last_nic.if_index || cur.ip != last_nic.ip || cur.ssid != last_nic.ssid);
             last_nic = cur;
             snap.net = cur;
             snap.auto_start_enabled = IsAutoStartEnabled();
@@ -350,7 +354,8 @@ void DaemonThreadMain() {
                     snap.untrusted_portal_host.clear();
                     snap.untrusted_portal_url.clear();
                 }
-                WriteLog("检测到网卡切换 → " + cur.adapter_name + (cur.is_wifi ? " [Wi-Fi]" : " [以太网]") + " " + cur.ip);
+                std::string nic_kind = cur.is_wifi ? (!cur.ssid.empty() ? (" [Wi-Fi · " + cur.ssid + "]") : " [Wi-Fi]") : " [以太网]";
+                WriteLog("检测到网卡切换 → " + cur.adapter_name + nic_kind + " " + cur.ip);
             } else if (resumed) {
                 WriteLog("检测到系统休眠唤醒，立即执行物理口外网复检。");
             }
@@ -367,6 +372,7 @@ void DaemonThreadMain() {
             std::string net_err;
             NcsiProbeResult ncsi;
             if (TestOnline(cfg, 3000, 4000, &net_err, &ncsi)) {
+                if (switched || resumed) FlushSystemDnsCache();
                 consecutive_fail = 0;
                 auth_paused = false;
                 pause_reason.clear();
@@ -519,6 +525,82 @@ bool SetAutoStartEnabled(bool enable, std::string& err_msg) {
     return true;
 }
 
+std::wstring ExtractAutoStartExePath(const std::wstring& cmd) {
+    size_t start = 0;
+    while (start < cmd.size() && (cmd[start] == L' ' || cmd[start] == L'\t')) ++start;
+    size_t end = cmd.size();
+    while (end > start && (cmd[end - 1] == L' ' || cmd[end - 1] == L'\t')) --end;
+    if (start >= end) return L"";
+
+    std::wstring trimmed = cmd.substr(start, end - start);
+    if (trimmed.front() == L'"') {
+        size_t close_q = trimmed.find(L'"', 1);
+        if (close_q == std::wstring::npos) return trimmed.substr(1);
+        return trimmed.substr(1, close_q - 1);
+    }
+
+    // 兼容无引号但路径含空格的旧值（如 C:\Program Files\BistuLink.exe --minimized）
+    std::wstring lower = trimmed;
+    for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
+    size_t pos = 0;
+    while ((pos = lower.find(L".exe", pos)) != std::wstring::npos) {
+        size_t after = pos + 4;
+        if (after == trimmed.size() || trimmed[after] == L' ' || trimmed[after] == L'\t') {
+            return trimmed.substr(0, after);
+        }
+        pos = after;
+    }
+
+    size_t sp = trimmed.find_first_of(L" \t");
+    return (sp == std::wstring::npos) ? trimmed : trimmed.substr(0, sp);
+}
+
+bool ShouldSyncAutoStartRegistry(const std::wstring& reg_cmd, const std::wstring& current_exe) {
+    if (current_exe.empty()) return false;
+    std::wstring expected = L"\"" + current_exe + L"\" --minimized";
+    if (_wcsicmp(reg_cmd.c_str(), expected.c_str()) == 0) return false;
+
+    std::wstring old_exe = ExtractAutoStartExePath(reg_cmd);
+    if (!old_exe.empty()) {
+        // 仅当原自启目标文件已失效/被移走时才纠偏；原目标仍存在时绝不劫持覆写
+        DWORD attr = GetFileAttributesW(old_exe.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SyncAutoStartPathIfMoved(bool* out_updated) {
+    if (out_updated) *out_updated = false;
+    if (detail::g_exe_path.empty()) return false;
+
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, KEY_READ, &hk) != ERROR_SUCCESS) return false;
+    DWORD type = 0, sz = 0;
+    LONG rc = RegQueryValueExW(hk, kRunValueName, nullptr, &type, nullptr, &sz);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || sz <= sizeof(wchar_t)) {
+        RegCloseKey(hk);
+        return false;
+    }
+    std::wstring cur(sz / sizeof(wchar_t) + 1, L'\0');
+    rc = RegQueryValueExW(hk, kRunValueName, nullptr, &type, reinterpret_cast<LPBYTE>(&cur[0]), &sz);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS) return false;
+    cur.resize(wcslen(cur.c_str()));
+
+    if (!ShouldSyncAutoStartRegistry(cur, detail::g_exe_path)) return true;
+
+    std::string err;
+    if (SetAutoStartEnabled(true, err)) {
+        if (out_updated) *out_updated = true;
+        WriteLog("检测到原开机自启目标已失效，已自动纠偏为当前程序路径。");
+        return true;
+    }
+    WriteLog("自动纠偏开机自启路径失败：" + err, "WARN");
+    return false;
+}
+
 bool LoadConfig(Config& cfg) {
     cfg.auto_start = IsAutoStartEnabled();
     std::string raw;
@@ -571,6 +653,7 @@ bool LoadConfig(Config& cfg) {
     cfg.interval_sec = gi("IntervalSec", 30);
     cfg.retry_max = gi("RetryMax", 5);
     cfg.auto_reconnect = gb("AutoReconnect", true);
+    cfg.hide_tray_icon = gb("HideTrayIcon", false);
 
     std::string enc = gs("PasswordProtected");
     std::string plain_disk = gs("Password");
@@ -634,6 +717,7 @@ bool SaveConfig(const Config& cfg, std::string& err_msg) {
         << "  \"IntervalSec\": " << std::max(10, cfg.interval_sec) << ",\r\n"
         << "  \"RetryMax\": " << std::max(1, cfg.retry_max) << ",\r\n"
         << "  \"AutoReconnect\": " << (cfg.auto_reconnect ? "true" : "false") << ",\r\n"
+        << "  \"HideTrayIcon\": " << (cfg.hide_tray_icon ? "true" : "false") << ",\r\n"
         << "  \"Password\": \"\",\r\n"
         << "  \"PasswordProtected\": \"" << enc_pwd << "\"\r\n"
         << "}\r\n";
@@ -658,7 +742,8 @@ ActionResult ExportMaskedDiagnosis(const Config& cfg, const RuntimeSnapshot& sna
         << "HttpsProbes: " << cfg.check_https_url_1 << " | " << cfg.check_https_url_2 << "\r\n"
         << "AutoStart(HKCU): " << (IsAutoStartEnabled() ? "Enabled" : "Disabled")
         << " | AutoReconnect: " << (cfg.auto_reconnect ? "Enabled" : "Disabled") << "\r\n"
-        << "ActiveAdapter: " << snap.net.adapter_name << (snap.net.is_wifi ? " [Wi-Fi]" : " [Ethernet]")
+        << "ActiveAdapter: " << snap.net.adapter_name
+        << (snap.net.is_wifi ? (!snap.net.ssid.empty() ? (" [Wi-Fi · " + snap.net.ssid + "]") : " [Wi-Fi]") : " [Ethernet]")
         << " | IP: " << snap.net.ip << " | MAC(Masked): " << MaskMac(snap.net.mac) << "\r\n"
         << "PhysicalDNSCount: " << snap.net.dns_servers.size() << "\r\n"
         << "Fingerprint: " << snap.net.fingerprint << "\r\n"
@@ -876,6 +961,7 @@ std::string BuildUiStateJson(const Config& cfg, const RuntimeSnapshot& snap, boo
         << "\"isWifi\":" << (snap.net.is_wifi ? "true" : "false") << ","
         << "\"adapterName\":\"" << JsonEscape(snap.net.adapter_name) << "\","
         << "\"adapterDesc\":\"" << JsonEscape(snap.net.adapter_desc) << "\","
+        << "\"ssid\":\"" << JsonEscape(snap.net.ssid) << "\","
         << "\"ip\":\"" << JsonEscape(snap.net.ip) << "\","
         << "\"mac\":\"" << JsonEscape(MaskMac(snap.net.mac)) << "\""
         << "},"

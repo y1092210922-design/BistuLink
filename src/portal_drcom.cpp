@@ -592,8 +592,10 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
         }
         if (TestOnline(eff_cfg, 3500, 4500, &post_err)) {
             g_hijack_after_ok_streak.store(0);
+            FlushSystemDnsCache();
             ar.ok = true;
-            ar.message = "认证成功 · " + nic.adapter_name + " (" + nic.ip + ") 物理口 HTTPS 直连已放行。";
+            std::string nic_tag = nic.adapter_name + (!nic.ssid.empty() ? (" · " + nic.ssid) : "");
+            ar.message = "认证成功 · " + nic_tag + " (" + nic.ip + ") 物理口 HTTPS 直连已放行。";
             WriteLog(ar.message);
             return ar;
         }

@@ -29,6 +29,7 @@ using namespace bistulink;
 
 constexpr wchar_t kHiddenClass[]       = L"BistuLinkTrayHiddenClass";
 constexpr wchar_t kSettingsClass[]     = L"BistuLinkSettingsWindowClass";
+constexpr wchar_t kTrayPopupClass[]    = L"BistuLinkTrayPopupClass";
 constexpr wchar_t kGithubUrl[]         = L"https://github.com/y1092210922-design/BistuLink";
 constexpr wchar_t kWebView2Download[]  = L"https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/";
 
@@ -38,22 +39,14 @@ constexpr UINT WM_APP_SHOW_SETTINGS = WM_APP + 3;
 constexpr UINT WM_APP_POST_JSON     = WM_APP + 4;
 constexpr UINT WM_APP_FINISH_UPDATE = WM_APP + 5;
 
-UINT g_wm_taskbar_created = 0;
+constexpr UINT_PTR IDT_TRIM_MEM     = 9001;
 
-constexpr UINT IDM_STATUS_INFO  = 2001;
-constexpr UINT IDM_OPEN_UI      = 2002;
-constexpr UINT IDM_CHECK_NOW    = 2003;
-constexpr UINT IDM_FORCE_LOGIN  = 2004;
-constexpr UINT IDM_AUTO_START   = 2005;
-constexpr UINT IDM_EXPORT_DIAG  = 2006;
-constexpr UINT IDM_OPEN_DIR     = 2007;
-constexpr UINT IDM_EXIT         = 2008;
-constexpr UINT IDM_HIDE_TRAY    = 2009;
-constexpr UINT IDM_LOGOUT       = 2010;
+UINT g_wm_taskbar_created = 0;
 
 HINSTANCE g_hInst = nullptr;
 HWND g_hHiddenWnd = nullptr;
 HWND g_hSettingsWnd = nullptr;
+HWND g_hTrayPopupWnd = nullptr;
 HANDLE g_hMutex = nullptr;
 NOTIFYICONDATAW g_nid{};
 bool g_tray_added = false;
@@ -74,6 +67,7 @@ std::mutex g_update_mutex;
 UpdateCheckResult g_latest_update;
 std::atomic<bool> g_update_busy{false};
 std::atomic<bool> g_auto_update_triggered{false};
+bool g_show_whats_new = false;
 
 // ---------------------------------------------------------------------
 // Crash MiniDump Fallback (Dynamic dbghelp.dll, zero extra runtime deps)
@@ -248,20 +242,30 @@ bool EnsureTrayIconAdded() {
     return g_tray_added;
 }
 
-void HideTrayIconToBackground() {
-    int ans = MessageBoxW(
-        g_hSettingsWnd,
-        L"隐藏托盘图标后，BistuLink 仍会在后台静默守护校园网。\n\n需要修改配置或退出时，只需再次双击运行 BistuLink.exe 即可立即唤回托盘图标和设置窗口。\n\n确认隐藏托盘图标吗？",
-        L"BistuLink · 隐藏托盘图标",
-        MB_ICONINFORMATION | MB_OKCANCEL | MB_DEFBUTTON2);
-    if (ans != IDOK) return;
-
+void ExecuteHideTrayIcon() {
     g_tray_hidden = true;
     if (g_tray_added) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         g_tray_added = false;
     }
-    WriteLog("用户已确认隐藏任务栏托盘图标（后台守护继续运行，再次双击 BistuLink.exe 可唤回）。");
+    Config cfg_copy;
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mutex);
+        g_cfg.hide_tray_icon = true;
+        cfg_copy = g_cfg;
+    }
+    std::string save_err;
+    if (!SaveConfig(cfg_copy, save_err)) {
+        WriteLog("保存隐藏托盘偏好失败：" + save_err, "WARN");
+    }
+    WriteLog("用户已确认隐藏任务栏托盘图标（已持久化，重启保持隐藏，再次双击 BistuLink.exe 可唤回）。");
+}
+
+void SuppressTrayTooltipWhilePopupOpen() {
+    if (!g_tray_added || g_tray_hidden) return;
+    g_nid.uFlags = NIF_TIP;
+    g_nid.szTip[0] = L'\0';
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
 void UpdateTrayIconAndTip(const RuntimeSnapshot& snap) {
@@ -270,16 +274,24 @@ void UpdateTrayIconAndTip(const RuntimeSnapshot& snap) {
     if (snap.state == ConnState::Online) ic = g_icon_online;
     else if (snap.state == ConnState::Reconnecting) ic = g_icon_warn;
 
-    std::string tip = "BistuLink · " + (snap.state_text.empty() ? "检测中" : snap.state_text);
-    if (snap.net.has_valid_ip) {
-        tip += " · " + snap.net.adapter_name + " (" + snap.net.ip + ")";
-    }
-    std::wstring wtip = Utf8ToWide(tip);
-    if (wtip.size() >= _countof(g_nid.szTip)) wtip.resize(_countof(g_nid.szTip) - 1);
-
     g_nid.uFlags = NIF_ICON | NIF_TIP;
     g_nid.hIcon = ic;
-    wcsncpy_s(g_nid.szTip, wtip.c_str(), _TRUNCATE);
+
+    // 右键浮窗打开期间保持系统托盘 Tooltip 为空，防止黑条遮挡底部的“退出”按钮
+    if (g_hTrayPopupWnd && IsWindow(g_hTrayPopupWnd)) {
+        g_nid.szTip[0] = L'\0';
+    } else {
+        std::string tip = "BistuLink · " + (snap.state_text.empty() ? "检测中" : snap.state_text);
+        if (snap.net.has_valid_ip) {
+            std::string net_lbl = snap.net.adapter_name;
+            if (!snap.net.ssid.empty()) net_lbl += " · " + snap.net.ssid;
+            tip += " · " + net_lbl + " (" + snap.net.ip + ")";
+        }
+        std::wstring wtip = Utf8ToWide(tip);
+        if (wtip.size() >= _countof(g_nid.szTip)) wtip.resize(_countof(g_nid.szTip) - 1);
+        wcsncpy_s(g_nid.szTip, wtip.c_str(), _TRUNCATE);
+    }
+
     if (!Shell_NotifyIconW(NIM_MODIFY, &g_nid)) {
         g_tray_added = false;
         EnsureTrayIconAdded();
@@ -338,6 +350,9 @@ void PushStateToWebView() {
     RuntimeSnapshot snap = GetCurrentSnapshot();
     g_webview->PostJson(BuildUiStateJson(cfg_copy, snap, g_dark_mode));
     PushUpdateStateToWebView();
+    if (g_show_whats_new) {
+        g_webview->PostJson("{\"type\":\"whatsNew\",\"version\":\"" BISTULINK_VERSION_STR "\"}");
+    }
 }
 
 void StartSilentUpdateCheckIfDue() {
@@ -358,19 +373,7 @@ void StartSilentUpdateCheckIfDue() {
     });
 }
 
-void TriggerManualLogout(bool from_ui) {
-    int ans = MessageBoxW(
-        g_hSettingsWnd,
-        L"确认向校园网网关发送注销下线请求吗？\n\n注销后当前设备将断开校园网外网连接（适用于多设备切换账号或顶号场景）。",
-        L"BistuLink · 注销下线确认",
-        MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2);
-    if (ans != IDYES) {
-        if (from_ui) {
-            PostJsonToUiThread("{\"type\":\"logoutResult\",\"ok\":false,\"cancelled\":true,\"message\":\"已取消注销。\"}");
-        }
-        return;
-    }
-
+void ExecuteLogoutAsync(bool from_ui) {
     Config cfg_copy;
     {
         std::lock_guard<std::mutex> lk(g_cfg_mutex);
@@ -388,10 +391,25 @@ void TriggerManualLogout(bool from_ui) {
             PostJsonToUiThread(resp);
         } else {
             ShowTrayBalloon(L"BistuLink · 注销下线",
-                            Utf8ToWide(ar.ok ? "已发送校园网注销请求，并已暂停后台自动重连。" : ar.message).c_str(),
+                            Utf8ToWide(ar.ok ? "已注销校园网并暂停后台自动重连。" : ar.message).c_str(),
                             ar.ok ? NIIF_INFO : NIIF_WARNING);
         }
     });
+}
+
+void TriggerManualLogout(bool from_ui) {
+    int ans = MessageBoxW(
+        g_hSettingsWnd,
+        L"确认向校园网网关发送注销下线请求吗？\n\n注销后当前设备将断开校园网外网连接（适用于多设备切换账号或顶号场景）。",
+        L"BistuLink · 注销下线确认",
+        MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2);
+    if (ans != IDYES) {
+        if (from_ui) {
+            PostJsonToUiThread("{\"type\":\"logoutResult\",\"ok\":false,\"cancelled\":true,\"message\":\"已取消注销。\"}");
+        }
+        return;
+    }
+    ExecuteLogoutAsync(from_ui);
 }
 
 void HandleUiMessage(const std::string& json_utf8) {
@@ -490,6 +508,11 @@ void HandleUiMessage(const std::string& json_utf8) {
             if (g_latest_update.manifest.version == ver) g_latest_update.ignored = true;
         }
         PostJsonToUiThread("{\"type\":\"updateState\",\"manual\":false,\"ok\":true,\"hasUpdate\":false,\"message\":\"\"}");
+        return;
+    }
+
+    if (type == "dismissWhatsNew") {
+        g_show_whats_new = false;
         return;
     }
 
@@ -633,7 +656,15 @@ void HandleUiMessage(const std::string& json_utf8) {
     scrub_kv();
 }
 
+void TrimProcessMemoryAfterWebViewClose() {
+    CoFreeUnusedLibrariesEx(0, 0);
+    HeapCompact(GetProcessHeap(), 0);
+    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+}
+
 void CloseSettingsWindowAndReleaseWebView() {
+    g_show_whats_new = false;
+    bool had_ui = (g_webview != nullptr) || (g_hSettingsWnd != nullptr);
     if (g_webview) {
         g_webview->Destroy();
         g_webview.reset();
@@ -641,6 +672,13 @@ void CloseSettingsWindowAndReleaseWebView() {
     if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {
         DestroyWindow(g_hSettingsWnd);
         g_hSettingsWnd = nullptr;
+    }
+    if (had_ui) {
+        TrimProcessMemoryAfterWebViewClose();
+        // 1.5s 后再做一次收尾回收，等 WebView2 COM 异步释放彻底落地
+        if (g_hHiddenWnd && IsWindow(g_hHiddenWnd)) {
+            SetTimer(g_hHiddenWnd, IDT_TRIM_MEM, 1500, nullptr);
+        }
     }
 }
 
@@ -654,6 +692,9 @@ void PromptInstallWebView2(const std::string& detail_err) {
 }
 
 void OpenOrFocusSettingsWindow() {
+    if (g_hHiddenWnd && IsWindow(g_hHiddenWnd)) {
+        KillTimer(g_hHiddenWnd, IDT_TRIM_MEM);
+    }
     if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {
         ShowWindow(g_hSettingsWnd, SW_RESTORE);
         SetForegroundWindow(g_hSettingsWnd);
@@ -714,49 +755,347 @@ void OpenOrFocusSettingsWindow() {
     }
 }
 
-void ShowTrayContextMenu() {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
+// ---------------------------------------------------------------------
+// 纯 Win32 原生双缓冲 GDI 极简 Geist 托盘右键浮窗（含原地隐藏/注销确认）
+// 零 WebView2 内存开销、0ms 秒出、Win11 硬件圆角 + 深浅色自适应
+// ---------------------------------------------------------------------
+enum class TrayPopupMode { Menu, ConfirmHide, ConfirmLogout };
 
-    RuntimeSnapshot snap = GetCurrentSnapshot();
-    std::string status_line = "状态：" + (snap.state_text.empty() ? "检测中" : snap.state_text);
-    if (snap.net.has_valid_ip) status_line += " · " + snap.net.adapter_name + " (" + snap.net.ip + ")";
+struct TrayPopupHit {
+    int id = 0;
+    RECT rc{};
+};
 
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS_INFO, Utf8ToWide(status_line).c_str());
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_UI, L"打开设置与状态");
-    SetMenuDefaultItem(menu, IDM_OPEN_UI, FALSE);
-    AppendMenuW(menu, MF_STRING, IDM_CHECK_NOW, L"立即检测 / 连接");
-    AppendMenuW(menu, MF_STRING, IDM_FORCE_LOGIN, L"强制重新认证");
-    AppendMenuW(menu, MF_STRING, IDM_LOGOUT, L"注销校园网下线");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), IDM_AUTO_START, L"开机自动启动");
-    AppendMenuW(menu, MF_STRING, IDM_EXPORT_DIAG, L"导出脱敏诊断（复制剪贴板）");
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_DIR, L"打开配置与日志目录");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_HIDE_TRAY, L"隐藏托盘图标（双击程序可唤回）");
-    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出 BistuLink");
+struct TrayPopupState {
+    TrayPopupMode mode = TrayPopupMode::Menu;
+    int hover_id = 0;
+    bool tracking_leave = false;
+    bool auto_start = false;
+    RuntimeSnapshot snap;
+    int anchor_x = 0;
+    int anchor_bottom = 0;
+    RECT work_area{};
+    UINT dpi = 96;
+    std::vector<TrayPopupHit> hits;
+};
 
-    POINT pt{};
-    GetCursorPos(&pt);
-    SetForegroundWindow(g_hHiddenWnd);
-    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hHiddenWnd, nullptr);
-    DestroyMenu(menu);
+TrayPopupState g_tp;
 
-    switch (cmd) {
-        case IDM_OPEN_UI:
+constexpr int TP_HEAD       = 101;
+constexpr int TP_OPEN       = 102;
+constexpr int TP_CHECK      = 103;
+constexpr int TP_AUTOSTART  = 104;
+constexpr int TP_LOGOUT     = 105;
+constexpr int TP_HIDE       = 106;
+constexpr int TP_EXIT       = 107;
+constexpr int TP_CF_BACK    = 201;
+constexpr int TP_CF_CONFIRM = 202;
+
+int TpScale(int px) {
+    return MulDiv(px, static_cast<int>(g_tp.dpi), 96);
+}
+
+void CloseTrayPopup(bool restore_tip = true) {
+    HWND old_pop = g_hTrayPopupWnd;
+    g_hTrayPopupWnd = nullptr;
+    if (old_pop && IsWindow(old_pop)) {
+        DestroyWindow(old_pop);
+    }
+    if (restore_tip && g_tray_added && !g_tray_hidden) {
+        UpdateTrayIconAndTip(GetCurrentSnapshot());
+    }
+}
+
+void ApplyTrayPopupDwm(HWND hwnd, bool dark) {
+    BOOL d = dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &d, sizeof(d));
+    DWORD corner = 2; /* DWMWCP_ROUND */
+    DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
+    COLORREF border = dark ? RGB(42, 42, 42) : RGB(220, 220, 220);
+    DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
+}
+
+void ComputeTrayPopupLayoutAndResize(HWND hwnd) {
+    g_tp.hits.clear();
+    const int w = TpScale(220);
+    const int pad = TpScale(6);
+    int h = 0;
+
+    if (g_tp.mode == TrayPopupMode::Menu) {
+        int y = pad;
+        const int head_h = TpScale(44);
+        g_tp.hits.push_back({TP_HEAD, {pad, y, w - pad, y + head_h}});
+        y += head_h + TpScale(9);
+
+        const int row_h = TpScale(30);
+        g_tp.hits.push_back({TP_OPEN, {pad, y, w - pad, y + row_h}}); y += row_h + TpScale(2);
+        g_tp.hits.push_back({TP_CHECK, {pad, y, w - pad, y + row_h}}); y += row_h + TpScale(2);
+        g_tp.hits.push_back({TP_AUTOSTART, {pad, y, w - pad, y + row_h}}); y += row_h + TpScale(9);
+
+        g_tp.hits.push_back({TP_LOGOUT, {pad, y, w - pad, y + row_h}}); y += row_h + TpScale(2);
+        g_tp.hits.push_back({TP_HIDE, {pad, y, w - pad, y + row_h}}); y += row_h + TpScale(2);
+        g_tp.hits.push_back({TP_EXIT, {pad, y, w - pad, y + row_h}}); y += row_h;
+        h = y + pad;
+    } else {
+        h = TpScale(128);
+        const int m = TpScale(14);
+        const int btn_h = TpScale(28);
+        const int btn_y = h - m - btn_h;
+        const int ok_w = TpScale(74);
+        const int back_w = TpScale(54);
+        const int gap = TpScale(6);
+        int ok_x = w - m - ok_w;
+        int back_x = ok_x - gap - back_w;
+        g_tp.hits.push_back({TP_CF_BACK, {back_x, btn_y, back_x + back_w, btn_y + btn_h}});
+        g_tp.hits.push_back({TP_CF_CONFIRM, {ok_x, btn_y, ok_x + ok_w, btn_y + btn_h}});
+    }
+
+    const int margin = TpScale(8);
+    int x = g_tp.anchor_x - w / 2;
+    if (x + w > g_tp.work_area.right - margin) x = g_tp.work_area.right - margin - w;
+    if (x < g_tp.work_area.left + margin) x = g_tp.work_area.left + margin;
+    int y = g_tp.anchor_bottom - h;
+    if (y < g_tp.work_area.top + margin) y = g_tp.work_area.top + margin;
+
+    SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+}
+
+void FillRoundRectGdi(HDC hdc, const RECT& r, int radius, COLORREF fill, COLORREF stroke, bool has_stroke) {
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = has_stroke ? CreatePen(PS_SOLID, 1, stroke) : static_cast<HPEN>(GetStockObject(NULL_PEN));
+    HGDIOBJ old_br = SelectObject(hdc, br);
+    HGDIOBJ old_pen = SelectObject(hdc, pen);
+    int extra = has_stroke ? 0 : 1;
+    RoundRect(hdc, r.left, r.top, r.right + extra, r.bottom + extra, radius, radius);
+    SelectObject(hdc, old_br);
+    SelectObject(hdc, old_pen);
+    DeleteObject(br);
+    if (has_stroke) DeleteObject(pen);
+}
+
+void PaintTrayPopup(HWND hwnd, HDC hdc) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    const bool dark = g_dark_mode;
+    const COLORREF col_bg        = dark ? RGB(22, 22, 22)    : RGB(255, 255, 255);
+    const COLORREF col_ink       = dark ? RGB(237, 237, 237) : RGB(23, 23, 23);
+    const COLORREF col_muted     = dark ? RGB(153, 153, 153) : RGB(102, 102, 102);
+    const COLORREF col_faint     = dark ? RGB(112, 112, 112) : RGB(143, 143, 143);
+    const COLORREF col_line      = dark ? RGB(38, 38, 38)    : RGB(235, 235, 235);
+    const COLORREF col_hover     = dark ? RGB(36, 36, 36)    : RGB(242, 242, 242);
+    const COLORREF col_danger_bg = dark ? RGB(54, 24, 26)    : RGB(253, 236, 237);
+    const COLORREF col_danger_fg = dark ? RGB(255, 107, 111) : RGB(199, 44, 50);
+    const COLORREF col_btn_bg    = dark ? RGB(237, 237, 237) : RGB(23, 23, 23);
+    const COLORREF col_btn_hv    = dark ? RGB(212, 212, 212) : RGB(51, 51, 51);
+    const COLORREF col_btn_fg    = dark ? RGB(10, 10, 10)    : RGB(255, 255, 255);
+    const COLORREF col_ghost_bd  = dark ? RGB(56, 56, 56)    : RGB(218, 218, 218);
+    const COLORREF col_sw_off    = dark ? RGB(48, 48, 48)    : RGB(226, 226, 226);
+
+    HBRUSH bg_br = CreateSolidBrush(col_bg);
+    FillRect(mem, &rc, bg_br);
+    DeleteObject(bg_br);
+
+    HFONT f_semi = CreateFontW(-TpScale(12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    HFONT f_reg  = CreateFontW(-TpScale(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    HFONT f_sub  = CreateFontW(-TpScale(11), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    HFONT f_mono = CreateFontW(-TpScale(11), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+
+    SetBkMode(mem, TRANSPARENT);
+    const int rad = TpScale(6);
+
+    auto draw_sep = [&](int y) {
+        HPEN pen = CreatePen(PS_SOLID, 1, col_line);
+        HGDIOBJ op = SelectObject(mem, pen);
+        MoveToEx(mem, TpScale(8), y, nullptr);
+        LineTo(mem, w - TpScale(8), y);
+        SelectObject(mem, op);
+        DeleteObject(pen);
+    };
+
+    if (g_tp.mode == TrayPopupMode::Menu) {
+        for (const auto& hit : g_tp.hits) {
+            bool hovered = (g_tp.hover_id == hit.id);
+            if (hovered) {
+                FillRoundRectGdi(mem, hit.rc, rad,
+                                 hit.id == TP_EXIT ? col_danger_bg : col_hover,
+                                 0, false);
+            }
+
+            if (hit.id == TP_HEAD) {
+                COLORREF dot_col = RGB(229, 72, 77);
+                if (g_tp.snap.state == ConnState::Online) dot_col = RGB(0, 166, 86);
+                else if (g_tp.snap.state == ConnState::Reconnecting) dot_col = RGB(217, 119, 6);
+
+                int d = TpScale(7);
+                int dx = hit.rc.left + TpScale(10);
+                int dy = hit.rc.top + TpScale(10);
+                HBRUSH dbr = CreateSolidBrush(dot_col);
+                HGDIOBJ ob = SelectObject(mem, dbr);
+                HGDIOBJ op = SelectObject(mem, GetStockObject(NULL_PEN));
+                Ellipse(mem, dx, dy, dx + d + 1, dy + d + 1);
+                SelectObject(mem, ob);
+                SelectObject(mem, op);
+                DeleteObject(dbr);
+
+                std::wstring st_txt = Utf8ToWide(g_tp.snap.state_text.empty() ? "检测中" : g_tp.snap.state_text);
+                RECT r_st = {dx + d + TpScale(7), hit.rc.top + TpScale(5), hit.rc.right - TpScale(76), hit.rc.top + TpScale(23)};
+                HGDIOBJ of = SelectObject(mem, f_semi);
+                SetTextColor(mem, col_ink);
+                DrawTextW(mem, st_txt.c_str(), -1, &r_st, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                std::string net_tag = g_tp.snap.net.has_valid_ip
+                    ? (!g_tp.snap.net.ssid.empty() ? g_tp.snap.net.ssid : g_tp.snap.net.adapter_name)
+                    : "--";
+                std::wstring wnet = Utf8ToWide(net_tag);
+                RECT r_net = {hit.rc.right - TpScale(84), hit.rc.top + TpScale(5), hit.rc.right - TpScale(10), hit.rc.top + TpScale(23)};
+                SelectObject(mem, f_sub);
+                SetTextColor(mem, col_muted);
+                DrawTextW(mem, wnet.c_str(), -1, &r_net, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+                std::wstring wip = Utf8ToWide(g_tp.snap.net.has_valid_ip ? g_tp.snap.net.ip : "等待物理网卡…");
+                RECT r_ip = {dx + d + TpScale(7), hit.rc.top + TpScale(23), hit.rc.right - TpScale(10), hit.rc.bottom - TpScale(3)};
+                SelectObject(mem, f_mono);
+                SetTextColor(mem, col_faint);
+                DrawTextW(mem, wip.c_str(), -1, &r_ip, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                SelectObject(mem, of);
+
+                draw_sep(hit.rc.bottom + TpScale(4));
+            } else {
+                const wchar_t* label = L"";
+                bool bold = false;
+                bool has_chevron = false;
+                bool is_switch = false;
+                if (hit.id == TP_OPEN) { label = L"打开设置"; bold = true; }
+                else if (hit.id == TP_CHECK) { label = L"立即检测"; }
+                else if (hit.id == TP_AUTOSTART) { label = L"开机自启"; is_switch = true; }
+                else if (hit.id == TP_LOGOUT) { label = L"注销下线"; has_chevron = true; }
+                else if (hit.id == TP_HIDE) { label = L"隐藏托盘"; has_chevron = true; }
+                else if (hit.id == TP_EXIT) { label = L"退出"; }
+
+                RECT r_txt = {hit.rc.left + TpScale(10), hit.rc.top, hit.rc.right - TpScale(36), hit.rc.bottom};
+                HGDIOBJ of = SelectObject(mem, bold ? f_semi : f_reg);
+                SetTextColor(mem, (hit.id == TP_EXIT && hovered) ? col_danger_fg : col_ink);
+                DrawTextW(mem, label, -1, &r_txt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                if (has_chevron) {
+                    RECT r_ch = {hit.rc.right - TpScale(24), hit.rc.top, hit.rc.right - TpScale(10), hit.rc.bottom};
+                    SelectObject(mem, f_sub);
+                    SetTextColor(mem, col_faint);
+                    DrawTextW(mem, L"›", -1, &r_ch, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                } else if (is_switch) {
+                    int sw_w = TpScale(26);
+                    int sw_h = TpScale(15);
+                    int sx = hit.rc.right - TpScale(10) - sw_w;
+                    int sy = hit.rc.top + ((hit.rc.bottom - hit.rc.top) - sw_h) / 2;
+                    RECT r_sw = {sx, sy, sx + sw_w, sy + sw_h};
+                    FillRoundRectGdi(mem, r_sw, sw_h, g_tp.auto_start ? col_btn_bg : col_sw_off, 0, false);
+
+                    int k = TpScale(11);
+                    int kp = TpScale(2);
+                    int kx = g_tp.auto_start ? (sx + sw_w - kp - k) : (sx + kp);
+                    int ky = sy + kp;
+                    COLORREF kcol = g_tp.auto_start ? col_btn_fg : (dark ? RGB(160, 160, 160) : RGB(255, 255, 255));
+                    HBRUSH kbr = CreateSolidBrush(kcol);
+                    HGDIOBJ ob = SelectObject(mem, kbr);
+                    HGDIOBJ op = SelectObject(mem, GetStockObject(NULL_PEN));
+                    Ellipse(mem, kx, ky, kx + k + 1, ky + k + 1);
+                    SelectObject(mem, ob);
+                    SelectObject(mem, op);
+                    DeleteObject(kbr);
+                }
+                SelectObject(mem, of);
+
+                if (hit.id == TP_AUTOSTART) {
+                    draw_sep(hit.rc.bottom + TpScale(4));
+                }
+            }
+        }
+    } else {
+        const bool is_hide = (g_tp.mode == TrayPopupMode::ConfirmHide);
+        const wchar_t* title = is_hide ? L"隐藏托盘图标" : L"注销校园网下线";
+        const wchar_t* desc  = is_hide
+            ? L"后台将继续守护校园网，再次双击 BistuLink.exe 可唤回。"
+            : L"将断开当前设备外网并暂停自动重连，适用于切换账号。";
+        const wchar_t* ok_txt = is_hide ? L"确认隐藏" : L"确认注销";
+
+        const int m = TpScale(14);
+        RECT r_t = {m, TpScale(13), w - m, TpScale(33)};
+        HGDIOBJ of = SelectObject(mem, f_semi);
+        SetTextColor(mem, col_ink);
+        DrawTextW(mem, title, -1, &r_t, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        RECT r_d = {m, TpScale(38), w - m, TpScale(80)};
+        SelectObject(mem, f_sub);
+        SetTextColor(mem, col_muted);
+        DrawTextW(mem, desc, -1, &r_d, DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+        for (const auto& hit : g_tp.hits) {
+            bool hovered = (g_tp.hover_id == hit.id);
+            if (hit.id == TP_CF_BACK) {
+                FillRoundRectGdi(mem, hit.rc, TpScale(6), hovered ? col_hover : col_bg, col_ghost_bd, true);
+                SelectObject(mem, f_sub);
+                SetTextColor(mem, col_ink);
+                RECT rt = hit.rc;
+                DrawTextW(mem, L"返回", -1, &rt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else if (hit.id == TP_CF_CONFIRM) {
+                FillRoundRectGdi(mem, hit.rc, TpScale(6), hovered ? col_btn_hv : col_btn_bg, 0, false);
+                SelectObject(mem, f_semi);
+                SetTextColor(mem, col_btn_fg);
+                RECT rt = hit.rc;
+                DrawTextW(mem, ok_txt, -1, &rt, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+        SelectObject(mem, of);
+    }
+
+    DeleteObject(f_semi);
+    DeleteObject(f_reg);
+    DeleteObject(f_sub);
+    DeleteObject(f_mono);
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+int HitTestTrayPopup(int x, int y) {
+    POINT pt{x, y};
+    for (const auto& hit : g_tp.hits) {
+        if (PtInRect(&hit.rc, pt)) return hit.id;
+    }
+    return 0;
+}
+
+void HandleTrayPopupClick(HWND hwnd, int id) {
+    if (id == 0) return;
+    switch (id) {
+        case TP_HEAD:
+        case TP_OPEN:
+            CloseTrayPopup();
             OpenOrFocusSettingsWindow();
             break;
-        case IDM_CHECK_NOW:
+        case TP_CHECK:
+            CloseTrayPopup();
             RequestDaemonCheckNow(false);
             break;
-        case IDM_FORCE_LOGIN:
-            RequestDaemonCheckNow(true);
-            break;
-        case IDM_LOGOUT:
-            TriggerManualLogout(false);
-            break;
-        case IDM_AUTO_START: {
+        case TP_AUTOSTART: {
             bool next = !IsAutoStartEnabled();
             std::string err;
             if (!SetAutoStartEnabled(next, err)) {
@@ -768,47 +1107,300 @@ void ShowTrayContextMenu() {
                 std::lock_guard<std::mutex> lk(g_cfg_mutex);
                 g_cfg.auto_start = next;
             }
+            g_tp.auto_start = next;
             PushStateToWebView();
+            InvalidateRect(hwnd, nullptr, FALSE);
             break;
         }
-        case IDM_EXPORT_DIAG: {
-            Config cfg_copy;
-            {
-                std::lock_guard<std::mutex> lk(g_cfg_mutex);
-                cfg_copy = g_cfg;
-            }
-            std::string p;
-            ActionResult ar = ExportMaskedDiagnosis(cfg_copy, GetCurrentSnapshot(), p);
-            ShowTrayBalloon(L"BistuLink · 脱敏诊断导出",
-                            Utf8ToWide(ar.message).c_str(),
-                            ar.ok ? NIIF_INFO : NIIF_ERROR);
+        case TP_LOGOUT:
+            g_tp.mode = TrayPopupMode::ConfirmLogout;
+            g_tp.hover_id = 0;
+            ComputeTrayPopupLayoutAndResize(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
             break;
-        }
-        case IDM_OPEN_DIR:
-            ShellExecuteW(nullptr, L"open", GetDataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        case TP_HIDE:
+            g_tp.mode = TrayPopupMode::ConfirmHide;
+            g_tp.hover_id = 0;
+            ComputeTrayPopupLayoutAndResize(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
             break;
-        case IDM_HIDE_TRAY:
-            HideTrayIconToBackground();
-            break;
-        case IDM_EXIT:
+        case TP_EXIT:
+            CloseTrayPopup();
             CloseSettingsWindowAndReleaseWebView();
             PostQuitMessage(0);
             break;
+        case TP_CF_BACK:
+            g_tp.mode = TrayPopupMode::Menu;
+            g_tp.hover_id = 0;
+            ComputeTrayPopupLayoutAndResize(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case TP_CF_CONFIRM: {
+            TrayPopupMode confirmed = g_tp.mode;
+            CloseTrayPopup();
+            if (confirmed == TrayPopupMode::ConfirmHide) {
+                ExecuteHideTrayIcon();
+            } else if (confirmed == TrayPopupMode::ConfirmLogout) {
+                ExecuteLogoutAsync(false);
+            }
+            break;
+        }
         default:
             break;
     }
 }
 
+LRESULT CALLBACK TrayPopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintTrayPopup(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, g_tp.hover_id != 0 ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        case WM_MOUSEMOVE: {
+            if (!g_tp.tracking_leave) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                g_tp.tracking_leave = true;
+            }
+            int x = static_cast<short>(LOWORD(lp));
+            int y = static_cast<short>(HIWORD(lp));
+            int next = HitTestTrayPopup(x, y);
+            if (next != g_tp.hover_id) {
+                g_tp.hover_id = next;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            g_tp.tracking_leave = false;
+            if (g_tp.hover_id != 0) {
+                g_tp.hover_id = 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONUP: {
+            int x = static_cast<short>(LOWORD(lp));
+            int y = static_cast<short>(HIWORD(lp));
+            HandleTrayPopupClick(hwnd, HitTestTrayPopup(x, y));
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wp == VK_ESCAPE) {
+                if (g_tp.mode != TrayPopupMode::Menu) {
+                    HandleTrayPopupClick(hwnd, TP_CF_BACK);
+                } else {
+                    CloseTrayPopup();
+                }
+                return 0;
+            }
+            if (wp == VK_RETURN && g_tp.mode != TrayPopupMode::Menu) {
+                HandleTrayPopupClick(hwnd, TP_CF_CONFIRM);
+                return 0;
+            }
+            break;
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) {
+                CloseTrayPopup();
+            }
+            return 0;
+        case WM_DESTROY:
+            g_hTrayPopupWnd = nullptr;
+            g_tp.tracking_leave = false;
+            g_tp.hover_id = 0;
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void ShowTrayContextMenu() {
+    CloseTrayPopup(false);
+    SuppressTrayTooltipWhilePopupOpen();
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT wa{};
+    if (GetMonitorInfoW(hMon, &mi)) wa = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+
+    g_tp = TrayPopupState{};
+    g_tp.mode = TrayPopupMode::Menu;
+    g_tp.snap = GetCurrentSnapshot();
+    g_tp.auto_start = IsAutoStartEnabled();
+    g_tp.dpi = GetDpiForMonitorSafe(hMon);
+    g_tp.work_area = wa;
+    g_tp.anchor_x = pt.x;
+    g_tp.anchor_bottom = std::min<int>(pt.y, wa.bottom - TpScale(8));
+
+    g_hTrayPopupWnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        kTrayPopupClass,
+        L"BistuLinkTrayMenu",
+        WS_POPUP,
+        0, 0, 10, 10,
+        g_hHiddenWnd, nullptr, g_hInst, nullptr);
+    if (!g_hTrayPopupWnd) return;
+
+    ApplyTrayPopupDwm(g_hTrayPopupWnd, g_dark_mode);
+    ComputeTrayPopupLayoutAndResize(g_hTrayPopupWnd);
+    ShowWindow(g_hTrayPopupWnd, SW_SHOWNORMAL);
+    SetForegroundWindow(g_hTrayPopupWnd);
+    UpdateWindow(g_hTrayPopupWnd);
+}
+
+void PaintSplashBackdrop(HWND hwnd, HDC hdc, bool dark) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (dpi < 96) dpi = 96;
+    auto sc = [&](int px) { return MulDiv(px, static_cast<int>(dpi), 96); };
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ old_bmp = SelectObject(mem, bmp);
+
+    COLORREF bg_col   = dark ? RGB(10, 10, 10)    : RGB(250, 250, 250);
+    COLORREF grid_col = dark ? RGB(22, 22, 22)    : RGB(240, 240, 240);
+    COLORREF fg_col   = dark ? RGB(237, 237, 237) : RGB(23, 23, 23);
+    COLORREF sub_col  = dark ? RGB(115, 115, 115) : RGB(143, 143, 143);
+
+    HBRUSH bg_br = CreateSolidBrush(bg_col);
+    FillRect(mem, &rc, bg_br);
+    DeleteObject(bg_br);
+
+    // 24px Geist 细纹网格
+    int step = std::max(12, sc(24));
+    HPEN grid_pen = CreatePen(PS_SOLID, 1, grid_col);
+    HGDIOBJ old_pen = SelectObject(mem, grid_pen);
+    for (int x = step; x < w; x += step) {
+        MoveToEx(mem, x, 0, nullptr);
+        LineTo(mem, x, h);
+    }
+    for (int y = step; y < h; y += step) {
+        MoveToEx(mem, 0, y, nullptr);
+        LineTo(mem, w, y);
+    }
+    SelectObject(mem, old_pen);
+    DeleteObject(grid_pen);
+
+    // 抗锯齿 SDF 居中圆角方块 + 极简空心三角 Logo（与 Geist 品牌一致，零锯齿）
+    int bs = sc(48);
+    int bx = (w - bs) / 2;
+    int by = (h / 2) - sc(46);
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = bs;
+    bi.bV5Height = -bs;
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask   = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask  = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    void* bits = nullptr;
+    HBITMAP hBadge = CreateDIBSection(mem, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (hBadge && bits) {
+        auto* px = static_cast<unsigned int*>(bits);
+        const double cx = (bs - 1) * 0.5;
+        const double cy = (bs - 1) * 0.5;
+        const double half = bs * 0.46;
+        const double rad = bs * 0.22;
+        const int bg_r = GetRValue(bg_col), bg_g = GetGValue(bg_col), bg_b = GetBValue(bg_col);
+        const int bd_v = dark ? 237 : 23;
+        const int tr_v = dark ? 10 : 255;
+
+        for (int y = 0; y < bs; ++y) {
+            for (int x = 0; x < bs; ++x) {
+                double rx = std::abs(x - cx) - (half - rad);
+                double ry = std::abs(y - cy) - (half - rad);
+                double d = std::hypot(std::max(rx, 0.0), std::max(ry, 0.0)) + std::min(std::max(rx, ry), 0.0) - rad;
+                double a = std::clamp(0.75 - d, 0.0, 1.0);
+
+                // 三角形归一化坐标
+                double tx = (x - cx) / (bs * 0.25);
+                double ty = (y - (cy + bs * 0.025)) / (bs * 0.25);
+                bool in_outer = (ty <= 0.68 && ty >= -0.86 && std::abs(tx) <= (ty + 0.86) * 0.60);
+                bool in_inner = (ty <= 0.44 && ty >= -0.42 && std::abs(tx) <= (ty + 0.42) * 0.60);
+                int fg_v = (in_outer && !in_inner) ? tr_v : bd_v;
+
+                int r = static_cast<int>(fg_v * a + bg_r * (1.0 - a));
+                int g = static_cast<int>(fg_v * a + bg_g * (1.0 - a));
+                int b = static_cast<int>(fg_v * a + bg_b * (1.0 - a));
+                px[y * bs + x] = (0xFFu << 24) | (static_cast<unsigned int>(r) << 16) |
+                                 (static_cast<unsigned int>(g) << 8) | static_cast<unsigned int>(b);
+            }
+        }
+        HDC bdc = CreateCompatibleDC(mem);
+        HGDIOBJ old_b = SelectObject(bdc, hBadge);
+        BitBlt(mem, bx, by, bs, bs, bdc, 0, 0, SRCCOPY);
+        SelectObject(bdc, old_b);
+        DeleteDC(bdc);
+        DeleteObject(hBadge);
+    }
+
+    SetBkMode(mem, TRANSPARENT);
+    HFONT f_title = CreateFontW(-sc(15), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HFONT f_sub = CreateFontW(-sc(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+
+    HGDIOBJ old_f = SelectObject(mem, f_title);
+    SetTextColor(mem, fg_col);
+    RECT rt{0, by + bs + sc(12), w, by + bs + sc(34)};
+    DrawTextW(mem, L"BistuLink", -1, &rt, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+    SelectObject(mem, f_sub);
+    SetTextColor(mem, sub_col);
+    RECT rs{0, by + bs + sc(35), w, by + bs + sc(55)};
+    DrawTextW(mem, L"正在载入界面…", -1, &rs, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+    SelectObject(mem, old_f);
+    DeleteObject(f_title);
+    DeleteObject(f_sub);
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-        case WM_ERASEBKGND: {
-            HDC hdc = reinterpret_cast<HDC>(wp);
-            RECT rc{};
-            GetClientRect(hwnd, &rc);
-            HBRUSH br = CreateSolidBrush(g_dark_mode ? RGB(10, 10, 10) : RGB(250, 250, 250));
-            FillRect(hdc, &rc, br);
-            DeleteObject(br);
+        case WM_ERASEBKGND:
             return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintSplashBackdrop(hwnd, hdc, g_dark_mode);
+            EndPaint(hwnd, &ps);
+            return 0;
         }
         case WM_SIZE:
             if (g_webview) g_webview->ResizeToParent();
@@ -897,6 +1489,14 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_SHOW_SETTINGS:
             if (g_tray_hidden) {
                 g_tray_hidden = false;
+                Config cfg_copy;
+                {
+                    std::lock_guard<std::mutex> lk(g_cfg_mutex);
+                    g_cfg.hide_tray_icon = false;
+                    cfg_copy = g_cfg;
+                }
+                std::string save_err;
+                SaveConfig(cfg_copy, save_err);
                 EnsureTrayIconAdded();
                 UpdateTrayIconAndTip(GetCurrentSnapshot());
             }
@@ -951,8 +1551,17 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_TIMER:
+            if (wp == IDT_TRIM_MEM) {
+                KillTimer(hwnd, IDT_TRIM_MEM);
+                if (!g_hSettingsWnd && !g_webview) {
+                    TrimProcessMemoryAfterWebViewClose();
+                }
+            }
+            return 0;
         case WM_ENDSESSION:
         case WM_CLOSE:
+            CloseTrayPopup();
             CloseSettingsWindowAndReleaseWebView();
             PostQuitMessage(0);
             return 0;
@@ -986,6 +1595,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (argv) LocalFree(argv);
 
     CleanupOldExeIfPresent(cleanup_old);
+    if (cleanup_old) g_show_whats_new = true;
 
     g_hMutex = CreateMutexW(nullptr, TRUE, L"Local\\BistuLinkSingleInstanceMutex");
     if (g_hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1026,10 +1636,38 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc_set.lpszClassName = kSettingsClass;
     RegisterClassExW(&wc_set);
 
+    WNDCLASSEXW wc_pop{};
+    wc_pop.cbSize = sizeof(wc_pop);
+    wc_pop.style = CS_DROPSHADOW;
+    wc_pop.lpfnWndProc = TrayPopupWndProc;
+    wc_pop.hInstance = hInst;
+    wc_pop.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc_pop.lpszClassName = kTrayPopupClass;
+    RegisterClassExW(&wc_pop);
+
     g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
 
     // 不可见顶层窗口：可接收 TaskbarCreated 广播、WM_POWERBROADCAST 休眠唤醒与 WM_SETTINGCHANGE
     g_hHiddenWnd = CreateWindowExW(0, kHiddenClass, L"BistuLinkTray", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mutex);
+        LoadConfig(g_cfg);
+        // 仅在静默自启（--minimized）时延续隐藏托盘偏好；用户主动双击启动时自动唤回图标与窗口，防止找不到程序
+        if (g_cfg.hide_tray_icon) {
+            if (start_minimized) {
+                g_tray_hidden = true;
+            } else {
+                g_cfg.hide_tray_icon = false;
+                g_tray_hidden = false;
+                std::string save_err;
+                SaveConfig(g_cfg, save_err);
+            }
+        }
+    }
+
+    // 若已开自启但 exe 被用户移到新目录（如从下载拖到桌面），启动时自动纠偏注册表路径
+    SyncAutoStartPathIfMoved();
 
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_hHiddenWnd;
@@ -1039,11 +1677,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_nid.hIcon = g_icon_warn;
     wcsncpy_s(g_nid.szTip, L"BistuLink · 正在检测网络…", _TRUNCATE);
     EnsureTrayIconAdded();
-
-    {
-        std::lock_guard<std::mutex> lk(g_cfg_mutex);
-        LoadConfig(g_cfg);
-    }
 
     WriteLog("BistuLink v" BISTULINK_VERSION_STR " 启动（物理口 UDP DNS + IP_UNICAST_IF + Schannel TLS + 302 信任边界 + Geist 深浅色界面）。");
 

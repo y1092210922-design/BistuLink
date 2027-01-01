@@ -4,6 +4,8 @@
 
 #include <iphlpapi.h>
 #include <netioapi.h>
+#include <netlistmgr.h>
+#include <objbase.h>
 #include <schannel.h>
 #include <security.h>
 #include <wincrypt.h>
@@ -23,6 +25,8 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "secur32.lib")
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
 
 namespace bistulink {
 
@@ -1289,6 +1293,123 @@ bool ProbeStrictHttps(const std::string& url, int timeout_ms, std::string& out_e
 
 } // namespace detail
 
+std::string SanitizeSsidBytes(const uint8_t* data, size_t len) {
+    if (!data || len == 0) return "";
+    size_t n = std::min<size_t>(len, 32);
+    while (n > 0 && data[n - 1] == 0) --n;
+    if (n == 0) return "";
+
+    std::string raw(reinterpret_cast<const char*>(data), n);
+    // 校验是否为合法 UTF-8；若不是（部分老旧路由广播 GBK 中文 SSID），按系统代码页 936 回退转 UTF-8
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    std::string utf8 = (wlen > 0) ? raw : detail::CodePageToUtf8(raw, 936);
+
+    std::string clean;
+    clean.reserve(utf8.size());
+    for (unsigned char c : utf8) {
+        if (c < 0x20 || c == 0x7F) continue;
+        clean.push_back(static_cast<char>(c));
+    }
+    return detail::Trim(clean);
+}
+
+bool FlushSystemDnsCache() {
+    using DnsFlushFn = BOOL(WINAPI*)();
+    HMODULE hDns = LoadLibraryW(L"dnsapi.dll");
+    if (!hDns) return false;
+    auto fn = reinterpret_cast<DnsFlushFn>(GetProcAddress(hDns, "DnsFlushResolverCache"));
+    bool ok = (fn != nullptr) && (fn() == TRUE);
+    FreeLibrary(hDns);
+    return ok;
+}
+
+namespace {
+
+struct SsidCacheState {
+    std::mutex mtx;
+    unsigned long if_index = 0;
+    std::string ip;
+    std::string ssid;
+    ULONGLONG tick_ms = 0;
+    bool valid = false;
+};
+
+constexpr ULONGLONG kSsidCacheTtlMs = 60000ULL;
+
+// 通过 Windows 原生 Network List Manager (INetworkListManager) 按物理网卡 GUID 读取当前连接网络名：
+// 彻底避免调用 wlanapi.dll（在 Win11 24H2+ 会被系统划入位置隐私管控并导致任务栏定位图标闪烁）
+std::string QueryWifiSsidByIfIndex(unsigned long if_index, const std::string& ip) {
+    if (if_index == 0) return "";
+
+    static SsidCacheState cache;
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(cache.mtx);
+        if (cache.valid && cache.if_index == if_index && cache.ip == ip &&
+            now >= cache.tick_ms && (now - cache.tick_ms) < kSsidCacheTtlMs) {
+            return cache.ssid;
+        }
+    }
+
+    std::string ssid;
+    NET_LUID luid{};
+    GUID iface_guid{};
+    if (ConvertInterfaceIndexToLuid(static_cast<NET_IFINDEX>(if_index), &luid) == NO_ERROR &&
+        ConvertInterfaceLuidToGuid(&luid, &iface_guid) == NO_ERROR) {
+        HRESULT hr_init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool need_uninit = (hr_init == S_OK || hr_init == S_FALSE);
+        if (SUCCEEDED(hr_init) || hr_init == RPC_E_CHANGED_MODE) {
+            INetworkListManager* pNlm = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_NetworkListManager, nullptr, CLSCTX_ALL,
+                                           IID_INetworkListManager,
+                                           reinterpret_cast<void**>(&pNlm))) && pNlm) {
+                IEnumNetworkConnections* pEnum = nullptr;
+                if (SUCCEEDED(pNlm->GetNetworkConnections(&pEnum)) && pEnum) {
+                    INetworkConnection* pConn = nullptr;
+                    ULONG fetched = 0;
+                    while (pEnum->Next(1, &pConn, &fetched) == S_OK && fetched == 1 && pConn) {
+                        GUID conn_guid{};
+                        if (SUCCEEDED(pConn->GetAdapterId(&conn_guid)) &&
+                            InlineIsEqualGUID(conn_guid, iface_guid)) {
+                            INetwork* pNet = nullptr;
+                            if (SUCCEEDED(pConn->GetNetwork(&pNet)) && pNet) {
+                                BSTR bname = nullptr;
+                                if (SUCCEEDED(pNet->GetName(&bname)) && bname) {
+                                    std::string utf8 = WideToUtf8(std::wstring(bname, SysStringLen(bname)));
+                                    SysFreeString(bname);
+                                    if (!utf8.empty()) {
+                                        ssid = SanitizeSsidBytes(reinterpret_cast<const uint8_t*>(utf8.data()),
+                                                                 utf8.size());
+                                    }
+                                }
+                                pNet->Release();
+                            }
+                            pConn->Release();
+                            break;
+                        }
+                        pConn->Release();
+                    }
+                    pEnum->Release();
+                }
+                pNlm->Release();
+            }
+            if (need_uninit) CoUninitialize();
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(cache.mtx);
+        cache.if_index = if_index;
+        cache.ip = ip;
+        cache.ssid = ssid;
+        cache.tick_ms = GetTickCount64();
+        cache.valid = true;
+    }
+    return ssid;
+}
+
+} // namespace
+
 NetIdentity GetActiveCampusIdentity() {
     NetIdentity result;
     DWORD best_inet_if = QueryBestInterfaceIndex("223.5.5.5");
@@ -1412,8 +1533,13 @@ NetIdentity GetActiveCampusIdentity() {
     std::sort(all_ips.begin(), all_ips.end());
 
     result = cands[0].id;
+    if (result.is_wifi && !g_loopback_test_mode.load()) {
+        result.ssid = QueryWifiSsidByIfIndex(result.if_index, result.ip);
+    }
     std::string fp = "BEST=" + std::to_string(best_inet_if) + "|ACT=" +
-                     std::to_string(result.if_index) + ":" + result.ip + "|ALL=";
+                     std::to_string(result.if_index) + ":" + result.ip;
+    if (!result.ssid.empty()) fp += "|SSID=" + result.ssid;
+    fp += "|ALL=";
     for (size_t i = 0; i < all_ips.size(); ++i) {
         if (i > 0) fp += ",";
         fp += all_ips[i];

@@ -1,10 +1,10 @@
 {
-  "version": "1.2.0",
-  "release_url": "https://github.com/y1092210922-design/BistuLink/releases/tag/v1.2.0",
-  "download_url": "https://github.com/y1092210922-design/BistuLink/releases/download/v1.2.0/BistuLink.exe",
+  "version": "1.2.1",
+  "release_url": "https://github.com/y1092210922-design/BistuLink/releases/tag/v1.2.1",
+  "download_url": "https://github.com/y1092210922-design/BistuLink/releases/download/v1.2.1/BistuLink.exe",
   "mirror_url": "",
-  "sha256": "8b54515a635af84f32dbe3ea39c00894b83cc719654fa97e2c1e41c08c9e8623",
-  "size": 662016,
-  "notes": "修复 v1.1.1 设置窗白屏；新增极简 ECDSA 公钥验签无黑框自动更新",
-  "signature": "74684e5b6ea8186b142c592836ab14771747e60e540c436ac2650c85aa2b2e8a70d52db890c0115f0dfa7c748df837b280ddd9dd9efeb385795e0eea705b575c"
+  "sha256": "dc0e53978ac8782bfc328a2fbfa1e9d6b51e336b9f8141be5f1afdedb7c8743b",
+  "size": 694272,
+  "notes": "全新极简托盘菜单、显示 Wi-Fi 名称、切网秒清 DNS 与零白屏开窗",
+  "signature": "aadfc2fd0b756ca9ed40cd61b73ef3029c0dcf9bde179ae7c50c36fab3868cfacd8ddf927b57013894e90662d3517798ec40b82465bac9ed82665d02ec0b49c3"
 }
