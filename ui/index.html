@@ -221,7 +221,11 @@
     color: var(--g-red-ink);
   }
   .cn-alert.show { display: flex; }
-  .cn-alert-text { flex: 1; min-width: 0; line-height: 1.4; }
+  .cn-alert-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .cn-alert-text { line-height: 1.4; word-break: break-word; }
+  .cn-alert-sub { display: none; font-size: 11px; line-height: 1.35; color: var(--g-muted); word-break: break-all; }
+  .cn-alert-sub.show { display: block; }
+  .cn-alert-ops { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
   .cn-alert-btn {
     border: none;
     background: var(--g-btn-primary-bg);
@@ -237,6 +241,22 @@
   }
   .cn-alert-btn:hover { background: var(--g-btn-primary-hover); }
   .cn-alert-btn:disabled { opacity: 0.6; cursor: default; }
+  .cn-alert-btn-ghost {
+    border: none;
+    background: var(--g-subtle);
+    color: var(--g-ink);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 4px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    box-shadow: 0 0 0 1px var(--g-line-med);
+  }
+  .cn-alert-btn-ghost:hover { background: var(--g-hover-bg); }
+  .cn-inline-hidden { display: none !important; }
 
   /* 极简单行更新提示条（默认隐藏） */
   .cn-update {
@@ -827,8 +847,14 @@
     <main class="cn-body">
       <!-- 按需显示的熔断/陌生门户安全拦截提示条 -->
       <div id="alertBanner" class="cn-alert">
-        <span id="alertText" class="cn-alert-text"></span>
-        <button id="btnAlertAction" class="cn-alert-btn" type="button"></button>
+        <div class="cn-alert-main">
+          <span id="alertText" class="cn-alert-text"></span>
+          <span id="alertSub" class="cn-alert-sub"></span>
+        </div>
+        <div class="cn-alert-ops">
+          <button id="btnAlertAction" class="cn-alert-btn" type="button"></button>
+          <button id="btnAlertCancel" class="cn-alert-btn-ghost cn-inline-hidden" type="button">取消</button>
+        </div>
       </div>
 
       <!-- 极简单行更新提示条（有新版本时自动展示，无托盘气泡） -->
@@ -848,16 +874,15 @@
         <div class="cn-whatsnew-head">
           <span class="cn-whatsnew-title">
             <span class="cn-dot"></span>
-            <span id="whatsNewTitle">已更新至 v1.2.1</span>
+            <span id="whatsNewTitle">已更新至 v1.2.2</span>
             <span class="cn-whatsnew-tag">本次变更</span>
           </span>
           <button id="btnDismissWhatsNew" class="cn-whatsnew-close" type="button">知道了 ×</button>
         </div>
         <ul class="cn-whatsnew-list">
-          <li>全新极简托盘右键浮窗，支持原地确认隐藏与注销</li>
-          <li>无线网卡直接显示当前 Wi-Fi 名称，状态一目了然</li>
-          <li>认证与切网自动刷新 DNS，减少切网断网等待</li>
-          <li>新增开窗细格过渡告别白屏，自启支持路径纠偏</li>
+          <li>陌生热点支持原地确认与一键清空，使用更安心</li>
+          <li>修复电脑长期不重启偶尔收不到更新提示的问题</li>
+          <li>修复按 F5 误触白屏等细节问题，运行更稳定</li>
         </ul>
       </div>
 
@@ -962,6 +987,13 @@
             <span id="probeMsg" class="cn-probe-msg">可一键探测门户端口与 Dr.COM 协议指纹</span>
             <button id="btnProbe" class="cn-btn-ghost cn-btn-sm" type="button">自动探测门户</button>
           </div>
+          <div class="cn-probe-row" id="trustedRow">
+            <span id="trustedMsg" class="cn-probe-msg">已信任自定义门户：无</span>
+            <div class="cn-alert-ops">
+              <button id="btnClearTrusted" class="cn-btn-ghost cn-btn-sm" type="button" disabled>清空信任</button>
+              <button id="btnClearTrustedCancel" class="cn-alert-btn-ghost cn-inline-hidden" type="button">取消</button>
+            </div>
+          </div>
         </div>
       </details>
 
@@ -995,7 +1027,7 @@
       <span class="cn-footer-right">
         <button id="btnCheckUpdate" class="cn-footer-link" type="button">检查更新</button>
         <button id="btnFooterStar" class="cn-star-pill" type="button" title="在 GitHub 上给项目点个 Star">☆ Star 开源</button>
-        <span id="verLabel">v1.2.1</span>
+        <span id="verLabel">v1.2.2</span>
       </span>
     </footer>
   </div>
@@ -1011,7 +1043,11 @@
     hydrated: false,
     waitingCheckToast: false,
     untrustedHost: "",
+    untrustedUrl: "",
     alertActionMode: "",
+    trustConfirming: false,
+    clearTrustedConfirming: false,
+    trustedHostsCount: 0,
     updateVersion: "",
     updateReleaseUrl: "",
     updateManualOnly: false,
@@ -1083,6 +1119,55 @@
     });
   }
 
+  function renderAlertBannerControls() {
+    const alertSub = document.getElementById("alertSub");
+    const alertBtn = document.getElementById("btnAlertAction");
+    const alertCancel = document.getElementById("btnAlertCancel");
+    if (!alertBtn || !alertCancel || !alertSub) return;
+
+    if (state.alertActionMode === "trust" && state.untrustedHost) {
+      if (state.trustConfirming) {
+        alertSub.textContent = "确定后将向 " + state.untrustedUrl + " 提交校园网学号密码，公共热点请点取消";
+        alertSub.classList.add("show");
+        alertBtn.textContent = "确定信任";
+        alertCancel.classList.remove("cn-inline-hidden");
+      } else {
+        alertSub.textContent = state.untrustedUrl;
+        alertSub.classList.toggle("show", !!state.untrustedUrl);
+        alertBtn.textContent = "信任此门户";
+        alertCancel.classList.add("cn-inline-hidden");
+      }
+    } else {
+      alertSub.textContent = "";
+      alertSub.classList.remove("show");
+      alertCancel.classList.add("cn-inline-hidden");
+    }
+  }
+
+  function renderClearTrustedControls() {
+    const btn = document.getElementById("btnClearTrusted");
+    const cancel = document.getElementById("btnClearTrustedCancel");
+    if (!btn || !cancel) return;
+    if (state.trustedHostsCount <= 0) {
+      state.clearTrustedConfirming = false;
+      btn.className = "cn-btn-ghost cn-btn-sm";
+      btn.textContent = "清空信任";
+      btn.disabled = true;
+      cancel.classList.add("cn-inline-hidden");
+      return;
+    }
+    btn.disabled = false;
+    if (state.clearTrustedConfirming) {
+      btn.className = "cn-alert-btn";
+      btn.textContent = "确定清空";
+      cancel.classList.remove("cn-inline-hidden");
+    } else {
+      btn.className = "cn-btn-ghost cn-btn-sm";
+      btn.textContent = "清空信任";
+      cancel.classList.add("cn-inline-hidden");
+    }
+  }
+
   function applyState(msg) {
     if (typeof msg.darkMode === "boolean") applyTheme(msg.darkMode);
     if (msg.version) document.getElementById("verLabel").textContent = "v" + msg.version;
@@ -1096,26 +1181,41 @@
     const alertText = document.getElementById("alertText");
     const alertBtn = document.getElementById("btnAlertAction");
     if (msg.untrustedPortalHost && msg.untrustedPortalUrl) {
+      if (state.untrustedHost !== msg.untrustedPortalHost || state.untrustedUrl !== msg.untrustedPortalUrl) {
+        state.trustConfirming = false;
+      }
       state.untrustedHost = msg.untrustedPortalHost;
+      state.untrustedUrl = msg.untrustedPortalUrl;
       state.alertActionMode = "trust";
-      alertText.textContent = "已拦截陌生认证门户 " + msg.untrustedPortalHost + "，防止密码外泄。如确认是本校门户可信任加入白名单。";
-      alertBtn.textContent = "信任此门户";
+      alertText.textContent = msg.authPauseReason
+        ? msg.authPauseReason
+        : ("已拦截陌生认证门户 " + msg.untrustedPortalHost + "，防止密码外泄。如确认是本校门户可信任加入白名单。");
+      renderAlertBannerControls();
       alertBanner.classList.add("show");
     } else if (msg.untrustedPortalHost) {
       state.untrustedHost = "";
+      state.untrustedUrl = "";
+      state.trustConfirming = false;
       state.alertActionMode = "resume";
       alertText.textContent = msg.authPauseReason || "检测到未知公共热点劫持，已拦截凭据提交。连回校园网后可重新检测。";
       alertBtn.textContent = "重新检测";
+      renderAlertBannerControls();
       alertBanner.classList.add("show");
     } else if (msg.authPaused) {
       state.untrustedHost = "";
+      state.untrustedUrl = "";
+      state.trustConfirming = false;
       state.alertActionMode = "resume";
       alertText.textContent = msg.authPauseReason || "后台自动认证已暂停，请确认账号密码或网费后重试。";
       alertBtn.textContent = "解除暂停并重试";
+      renderAlertBannerControls();
       alertBanner.classList.add("show");
     } else {
       state.untrustedHost = "";
+      state.untrustedUrl = "";
+      state.trustConfirming = false;
       state.alertActionMode = "";
+      renderAlertBannerControls();
       alertBanner.classList.remove("show");
     }
 
@@ -1167,6 +1267,16 @@
         state.autoStart = !!cfg.autoStart;
         setSwitch(document.getElementById("swAutoStart"), state.autoStart);
       }
+
+      const thList = Array.isArray(cfg.trustedPortalHosts) ? cfg.trustedPortalHosts : [];
+      state.trustedHostsCount = thList.length;
+      const trustedMsg = document.getElementById("trustedMsg");
+      if (trustedMsg) {
+        trustedMsg.textContent = thList.length > 0
+          ? ("已信任自定义门户 (" + thList.length + ")：" + thList.join(", "))
+          : "已信任自定义门户：无";
+      }
+      renderClearTrustedControls();
     }
   }
 
@@ -1361,12 +1471,25 @@
 
   document.getElementById("btnAlertAction").addEventListener("click", () => {
     if (state.alertActionMode === "trust" && state.untrustedHost) {
-      postToNative({ type: "trustPortal", host: state.untrustedHost });
+      if (!state.trustConfirming) {
+        state.trustConfirming = true;
+        renderAlertBannerControls();
+        return;
+      }
+      const host = state.untrustedHost;
+      state.trustConfirming = false;
+      renderAlertBannerControls();
+      postToNative({ type: "trustPortal", host, confirmed: true });
     } else if (state.alertActionMode === "resume") {
       state.waitingCheckToast = true;
       showToast("正在解除暂停并重新认证…", "", 0);
       postToNative({ type: "resumeAuth" });
     }
+  });
+
+  document.getElementById("btnAlertCancel").addEventListener("click", () => {
+    state.trustConfirming = false;
+    renderAlertBannerControls();
   });
 
   document.getElementById("btnProbe").addEventListener("click", () => {
@@ -1380,6 +1503,23 @@
       portalUrl: document.getElementById("inpPortal").value.trim() || "http://lan.bistu.edu.cn/",
       port: parseInt(document.getElementById("inpPort").value, 10) || 801
     });
+  });
+
+  document.getElementById("btnClearTrusted").addEventListener("click", () => {
+    if (state.trustedHostsCount <= 0) return;
+    if (!state.clearTrustedConfirming) {
+      state.clearTrustedConfirming = true;
+      renderClearTrustedControls();
+      return;
+    }
+    state.clearTrustedConfirming = false;
+    renderClearTrustedControls();
+    postToNative({ type: "clearTrustedPortals", confirmed: true });
+  });
+
+  document.getElementById("btnClearTrustedCancel").addEventListener("click", () => {
+    state.clearTrustedConfirming = false;
+    renderClearTrustedControls();
   });
 
   document.getElementById("btnDiag").addEventListener("click", () => {

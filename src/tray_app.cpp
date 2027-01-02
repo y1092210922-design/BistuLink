@@ -33,11 +33,24 @@ constexpr wchar_t kTrayPopupClass[]    = L"BistuLinkTrayPopupClass";
 constexpr wchar_t kGithubUrl[]         = L"https://github.com/y1092210922-design/BistuLink";
 constexpr wchar_t kWebView2Download[]  = L"https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/";
 
-constexpr UINT WM_APP_TRAY          = WM_APP + 1;
-constexpr UINT WM_APP_STATE_PUSH    = WM_APP + 2;
-constexpr UINT WM_APP_SHOW_SETTINGS = WM_APP + 3;
-constexpr UINT WM_APP_POST_JSON     = WM_APP + 4;
-constexpr UINT WM_APP_FINISH_UPDATE = WM_APP + 5;
+constexpr UINT WM_APP_TRAY                  = WM_APP + 1;
+constexpr UINT WM_APP_STATE_PUSH            = WM_APP + 2;
+constexpr UINT WM_APP_SHOW_SETTINGS         = WM_APP + 3;
+constexpr UINT WM_APP_POST_JSON             = WM_APP + 4;
+constexpr UINT WM_APP_FINISH_UPDATE         = WM_APP + 5;
+constexpr UINT WM_APP_SHOW_BALLOON          = WM_APP + 6;
+constexpr UINT WM_APP_CONFIRM_LOGOUT        = WM_APP + 7;
+
+struct BalloonPayload {
+    std::wstring title;
+    std::wstring body;
+    DWORD flags = NIIF_INFO;
+};
+
+struct FinishUpdatePayload {
+    std::wstring staged_path;
+    HANDLE lock_handle = INVALID_HANDLE_VALUE;
+};
 
 constexpr UINT_PTR IDT_TRIM_MEM     = 9001;
 
@@ -66,7 +79,7 @@ std::atomic<uint64_t> g_probe_seq{0};
 std::mutex g_update_mutex;
 UpdateCheckResult g_latest_update;
 std::atomic<bool> g_update_busy{false};
-std::atomic<bool> g_auto_update_triggered{false};
+std::atomic<ULONGLONG> g_last_auto_update_attempt_tick{0};
 bool g_show_whats_new = false;
 
 // ---------------------------------------------------------------------
@@ -77,7 +90,7 @@ LONG WINAPI OnUnhandledCrash(EXCEPTION_POINTERS* ep) {
                                               PMINIDUMP_EXCEPTION_INFORMATION,
                                               PMINIDUMP_USER_STREAM_INFORMATION,
                                               PMINIDUMP_CALLBACK_INFORMATION);
-    HMODULE hDbg = LoadLibraryW(L"dbghelp.dll");
+    HMODULE hDbg = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (hDbg) {
         auto pWrite = reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(hDbg, "MiniDumpWriteDump"));
         if (pWrite) {
@@ -86,7 +99,8 @@ LONG WINAPI OnUnhandledCrash(EXCEPTION_POINTERS* ep) {
             wchar_t fname[128]{};
             swprintf_s(fname, L"\\crash-%04u%02u%02u-%02u%02u%02u.dmp",
                        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-            std::wstring path = GetDataDir() + fname;
+            // 崩溃转储写入 %LOCALAPPDATA%\BistuLink，避免随 Roaming 配置跨机漫游
+            std::wstring path = GetLocalDataDir() + fname;
             HANDLE hf = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hf != INVALID_HANDLE_VALUE) {
                 MINIDUMP_EXCEPTION_INFORMATION mei{};
@@ -107,7 +121,7 @@ LONG WINAPI OnUnhandledCrash(EXCEPTION_POINTERS* ep) {
 // ---------------------------------------------------------------------
 UINT GetDpiForMonitorSafe(HMONITOR hMon) {
     using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    HMODULE hShcore = LoadLibraryW(L"shcore.dll");
+    HMODULE hShcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (hShcore) {
         auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(hShcore, "GetDpiForMonitor"));
         UINT dx = 96, dy = 96;
@@ -355,9 +369,22 @@ void PushStateToWebView() {
     }
 }
 
+void PostTrayBalloonFromAnyThread(const std::wstring& title, const std::wstring& body, DWORD flags = NIIF_INFO) {
+    if (!g_hHiddenWnd || !IsWindow(g_hHiddenWnd)) return;
+    auto* p = new BalloonPayload{title, body, flags};
+    if (!PostMessageW(g_hHiddenWnd, WM_APP_SHOW_BALLOON, 0, reinterpret_cast<LPARAM>(p))) {
+        delete p;
+    }
+}
+
 void StartSilentUpdateCheckIfDue() {
-    if (g_auto_update_triggered.exchange(true)) return;
+    // 先判断是否已满 24h 自动检查周期，再做内存尝试节流（失败后 30 分钟冷却，成功后由落盘时间戳控 24h），
+    // 确保长驻多天不重启的进程也能每日自动触发检查
     if (!ShouldAutoCheckUpdateNow()) return;
+    ULONGLONG now_tick = GetTickCount64();
+    ULONGLONG prev_tick = g_last_auto_update_attempt_tick.load();
+    if (prev_tick != 0 && (now_tick - prev_tick) < 1800000ULL) return;
+    if (!g_last_auto_update_attempt_tick.compare_exchange_strong(prev_tick, now_tick)) return;
     if (g_update_busy.exchange(true)) return;
     EnqueueUiWorkerTask([]() {
         UpdateCheckResult r = CheckForUpdate(false);
@@ -390,9 +417,10 @@ void ExecuteLogoutAsync(bool from_ui) {
                                ",\"message\":\"" + JsonEscape(ar.message) + "\"}";
             PostJsonToUiThread(resp);
         } else {
-            ShowTrayBalloon(L"BistuLink · 注销下线",
-                            Utf8ToWide(ar.ok ? "已注销校园网并暂停后台自动重连。" : ar.message).c_str(),
-                            ar.ok ? NIIF_INFO : NIIF_WARNING);
+            PostTrayBalloonFromAnyThread(
+                L"BistuLink · 注销下线",
+                Utf8ToWide(ar.ok ? "已注销校园网并暂停后台自动重连。" : ar.message),
+                ar.ok ? NIIF_INFO : NIIF_WARNING);
         }
     });
 }
@@ -444,28 +472,77 @@ void HandleUiMessage(const std::string& json_utf8) {
     }
 
     if (type == "logout") {
-        TriggerManualLogout(true);
+        // 异步投递到主消息循环再弹原生确认，避免在 WebView2 回调内启动模态泵导致重入销毁
+        if (g_hHiddenWnd && IsWindow(g_hHiddenWnd)) {
+            PostMessageW(g_hHiddenWnd, WM_APP_CONFIRM_LOGOUT, 1, 0);
+        }
         return;
     }
 
     if (type == "trustPortal") {
+        if (GetJsonVal(kv, "confirmed") != "true") {
+            PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":false,\"message\":\"请先点击「确定信任」完成二次确认。\"}");
+            return;
+        }
         std::string host = GetJsonVal(kv, "host", "");
-        if (host.empty()) return;
+        RuntimeSnapshot snap = GetCurrentSnapshot();
+        auto to_low = [](std::string s) {
+            for (char& c : s) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            return s;
+        };
+        std::string norm_req = to_low(host);
+        std::string norm_cur = to_low(snap.untrusted_portal_host);
+        if (!IsSafePortalHostName(norm_req) || norm_cur.empty() || norm_req != norm_cur || snap.untrusted_portal_url.empty()) {
+            PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":false,\"message\":\"当前没有匹配的待信任门户主机，已拒绝操作。\"}");
+            return;
+        }
         Config next_cfg;
         {
             std::lock_guard<std::mutex> lk(g_cfg_mutex);
-            if (std::find(g_cfg.trusted_portal_hosts.begin(), g_cfg.trusted_portal_hosts.end(), host) ==
+            if (std::find(g_cfg.trusted_portal_hosts.begin(), g_cfg.trusted_portal_hosts.end(), norm_cur) ==
                 g_cfg.trusted_portal_hosts.end()) {
-                g_cfg.trusted_portal_hosts.push_back(host);
+                g_cfg.trusted_portal_hosts.push_back(norm_cur);
             }
             next_cfg = g_cfg;
         }
         std::string err;
         if (SaveConfig(next_cfg, err)) {
-            WriteLog("用户已将门户主机 " + host + " 加入可信白名单。");
+            WriteLog("用户经界面原地二次确认将门户主机 " + norm_cur + " 加入可信白名单。");
             UpdateDaemonConfig(next_cfg, true);
             RequestDaemonCheckNow(true);
-            PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":true,\"message\":\"已信任 " + JsonEscape(host) + "，正在重新连接…\"}");
+            PushStateToWebView();
+            PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":true,\"message\":\"已信任 " + JsonEscape(norm_cur) + "，正在重新连接…\"}");
+        } else {
+            PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":false,\"message\":\"" + JsonEscape(err) + "\"}");
+        }
+        return;
+    }
+
+    if (type == "clearTrustedPortals") {
+        if (GetJsonVal(kv, "confirmed") != "true") {
+            PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":false,\"message\":\"请先点击「确定清空」完成二次确认。\"}");
+            return;
+        }
+        Config next_cfg;
+        bool had_any = false;
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mutex);
+            had_any = !g_cfg.trusted_portal_hosts.empty();
+            g_cfg.trusted_portal_hosts.clear();
+            next_cfg = g_cfg;
+        }
+        if (!had_any) {
+            PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":true,\"message\":\"当前没有自定义信任门户记录。\"}");
+            return;
+        }
+        std::string err;
+        if (SaveConfig(next_cfg, err)) {
+            WriteLog("用户已清空全部自定义可信门户白名单。");
+            UpdateDaemonConfig(next_cfg, false);
+            PushStateToWebView();
+            PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":true,\"message\":\"已清空自定义信任门户白名单。\"}");
         } else {
             PostJsonToUiThread("{\"type\":\"trustResult\",\"ok\":false,\"message\":\"" + JsonEscape(err) + "\"}");
         }
@@ -518,7 +595,7 @@ void HandleUiMessage(const std::string& json_utf8) {
 
     if (type == "openUpdateUrl") {
         std::string url = GetJsonVal(kv, "url", "");
-        if (IsSafeHttpsUrl(url)) {
+        if (IsOfficialReleaseUrl(url)) {
             ShellExecuteW(nullptr, L"open", Utf8ToWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         } else {
             ShellExecuteW(nullptr, L"open", (std::wstring(kGithubUrl) + L"/releases").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -539,12 +616,14 @@ void HandleUiMessage(const std::string& json_utf8) {
         if (g_update_busy.exchange(true)) return;
         EnqueueUiWorkerTask([m]() {
             std::wstring staged_path;
+            HANDLE lock_handle = INVALID_HANDLE_VALUE;
             UpdateApplyResult ar = DownloadVerifyAndPrepareUpdate(m, staged_path, [](int pct, const std::string& stage) {
                 std::string pmsg = "{\"type\":\"updateProgress\",\"percent\":" + std::to_string(pct) +
                                    ",\"stage\":\"" + JsonEscape(stage) + "\"}";
                 PostJsonToUiThread(pmsg);
-            });
+            }, &lock_handle);
             if (!ar.ok) {
+                if (lock_handle != INVALID_HANDLE_VALUE) CloseHandle(lock_handle);
                 g_update_busy.store(false);
                 std::string resp = std::string("{\"type\":\"updateResult\",\"ok\":false,\"needManual\":") +
                                    (ar.need_manual_download ? "true" : "false") +
@@ -554,9 +633,10 @@ void HandleUiMessage(const std::string& json_utf8) {
                 return;
             }
             PostJsonToUiThread("{\"type\":\"updateProgress\",\"percent\":100,\"stage\":\"校验通过，正在重启…\"}");
-            auto* heap_path = new std::wstring(staged_path);
-            if (!PostMessageW(g_hHiddenWnd, WM_APP_FINISH_UPDATE, 0, reinterpret_cast<LPARAM>(heap_path))) {
-                delete heap_path;
+            auto* heap_payload = new FinishUpdatePayload{staged_path, lock_handle};
+            if (!PostMessageW(g_hHiddenWnd, WM_APP_FINISH_UPDATE, 0, reinterpret_cast<LPARAM>(heap_payload))) {
+                if (heap_payload->lock_handle != INVALID_HANDLE_VALUE) CloseHandle(heap_payload->lock_handle);
+                delete heap_payload;
                 g_update_busy.store(false);
             }
         });
@@ -1512,13 +1592,22 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_APP_FINISH_UPDATE: {
-            auto* staged = reinterpret_cast<std::wstring*>(lp);
-            if (!staged) return 0;
-            std::wstring staged_path = *staged;
-            delete staged;
+            auto* payload = reinterpret_cast<FinishUpdatePayload*>(lp);
+            if (!payload) return 0;
+            std::wstring staged_path = payload->staged_path;
+            HANDLE lock_handle = payload->lock_handle;
+            delete payload;
 
-            StopDaemon();
+            bool daemon_clean = StopDaemon();
             CloseSettingsWindowAndReleaseWebView();
+            if (!daemon_clean) {
+                if (lock_handle != INVALID_HANDLE_VALUE) CloseHandle(lock_handle);
+                DeleteFileW(staged_path.c_str());
+                MessageBoxW(nullptr,
+                            L"后台网络任务未能及时结束，为安全已中止本次原地替换，请重新打开软件后再试。",
+                            L"BistuLink · 更新已中止", MB_ICONWARNING | MB_OK);
+                ExitProcess(0);
+            }
             if (g_hMutex) {
                 ReleaseMutex(g_hMutex);
                 CloseHandle(g_hMutex);
@@ -1526,9 +1615,10 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
 
             std::string swap_err;
-            if (SwapAndLaunchUpdatedExe(staged_path, GetExePath(), swap_err)) {
+            if (SwapAndLaunchUpdatedExe(staged_path, GetExePath(), swap_err, &lock_handle)) {
                 PostQuitMessage(0);
             } else {
+                if (lock_handle != INVALID_HANDLE_VALUE) CloseHandle(lock_handle);
                 DeleteFileW(staged_path.c_str());
                 g_hMutex = CreateMutexW(nullptr, TRUE, L"Local\\BistuLinkSingleInstanceMutex");
                 g_update_busy.store(false);
@@ -1541,6 +1631,18 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             L"BistuLink · 更新失败", MB_ICONWARNING | MB_OK);
                 OpenOrFocusSettingsWindow();
             }
+            return 0;
+        }
+        case WM_APP_SHOW_BALLOON: {
+            auto* p = reinterpret_cast<BalloonPayload*>(lp);
+            if (p) {
+                ShowTrayBalloon(p->title.c_str(), p->body.c_str(), p->flags);
+                delete p;
+            }
+            return 0;
+        }
+        case WM_APP_CONFIRM_LOGOUT: {
+            TriggerManualLogout(wp != 0);
             return 0;
         }
         case WM_APP_POST_JSON: {
@@ -1560,6 +1662,11 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_ENDSESSION:
+            if (wp == FALSE) return 0;
+            CloseTrayPopup();
+            CloseSettingsWindowAndReleaseWebView();
+            PostQuitMessage(0);
+            return 0;
         case WM_CLOSE:
             CloseTrayPopup();
             CloseSettingsWindowAndReleaseWebView();
@@ -1573,6 +1680,8 @@ LRESULT CALLBACK HiddenWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    // 尽早锁定默认 DLL 搜索路径仅限 System32，防“下载目录”等场景下的同目录 DLL 预加载劫持
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     g_hInst = hInst;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1696,7 +1805,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
 
-    StopDaemon();
+    bool clean_stop = StopDaemon();
     CloseSettingsWindowAndReleaseWebView();
 
     if (g_tray_added) {
@@ -1711,6 +1820,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         ReleaseMutex(g_hMutex);
         CloseHandle(g_hMutex);
         g_hMutex = nullptr;
+    }
+    if (!clean_stop) {
+        // 有残余阻塞线程超时 detach 时直接结束进程，避免 C++ 全局静态析构触发 UAF
+        ExitProcess(0);
     }
     WSACleanup();
     CoUninitialize();

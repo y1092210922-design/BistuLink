@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -35,6 +36,19 @@ constexpr const char* kManifestUrls[] = {
 constexpr uint64_t kMaxUpdateFileBytes = 16ULL * 1024ULL * 1024ULL; // 16 MB 上限
 constexpr uint64_t kMinUpdateFileBytes = 64ULL * 1024ULL;           // 64 KB 下限
 constexpr uint64_t kAutoCheckIntervalSec = 86400ULL;                // 24 小时最多自动查 1 次
+constexpr char kOfficialRepoHttpsPrefix[] = "https://github.com/y1092210922-design/bistulink/";
+
+struct ScopedWinHttpTrack {
+    HINTERNET h = nullptr;
+    explicit ScopedWinHttpTrack(HINTERNET handle) : h(handle) {
+        if (h) detail::RegisterActiveWinHttpHandle(h);
+    }
+    ~ScopedWinHttpTrack() {
+        if (h && detail::UnregisterActiveWinHttpHandle(h)) {
+            WinHttpCloseHandle(h);
+        }
+    }
+};
 
 int HexVal(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -162,6 +176,7 @@ bool WinHttpGetHttpsString(const std::string& url, int timeout_ms, size_t max_by
         out_err = "初始化网络会话失败";
         return false;
     }
+    ScopedWinHttpTrack session_guard(hSession);
     WinHttpSetTimeouts(hSession, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
@@ -173,6 +188,7 @@ bool WinHttpGetHttpsString(const std::string& url, int timeout_ms, size_t max_by
                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                             WINHTTP_FLAG_SECURE);
         if (hReq) {
+            ScopedWinHttpTrack req_guard(hReq);
             if (WinHttpSendRequest(hReq, L"Cache-Control: no-cache\r\n", static_cast<DWORD>(-1L),
                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(hReq, nullptr)) {
@@ -208,11 +224,9 @@ bool WinHttpGetHttpsString(const std::string& url, int timeout_ms, size_t max_by
             } else {
                 out_err = "连接超时 (err=" + std::to_string(GetLastError()) + ")";
             }
-            WinHttpCloseHandle(hReq);
         }
         WinHttpCloseHandle(hConn);
     }
-    WinHttpCloseHandle(hSession);
     return ok;
 }
 
@@ -244,6 +258,7 @@ bool WinHttpDownloadHttpsFile(const std::string& url, const std::wstring& dest_p
         out_err = "初始化下载会话失败";
         return false;
     }
+    ScopedWinHttpTrack session_guard(hSession);
     WinHttpSetTimeouts(hSession, timeout_ms, timeout_ms, timeout_ms, 20000);
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
@@ -255,6 +270,7 @@ bool WinHttpDownloadHttpsFile(const std::string& url, const std::wstring& dest_p
                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                             WINHTTP_FLAG_SECURE);
         if (hReq) {
+            ScopedWinHttpTrack req_guard(hReq);
             if (WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(hReq, nullptr)) {
@@ -329,11 +345,9 @@ bool WinHttpDownloadHttpsFile(const std::string& url, const std::wstring& dest_p
             } else {
                 out_err = "下载连接超时 (err=" + std::to_string(GetLastError()) + ")";
             }
-            WinHttpCloseHandle(hReq);
         }
         WinHttpCloseHandle(hConn);
     }
-    WinHttpCloseHandle(hSession);
     return ok;
 }
 
@@ -388,10 +402,33 @@ bool IsSafeHttpsUrl(const std::string& url) {
     return pu.valid && pu.is_https && !pu.host.empty();
 }
 
+bool IsOfficialReleaseUrl(const std::string& url) {
+    if (!IsSafeHttpsUrl(url)) return false;
+    std::string u = detail::Trim(url);
+    std::string low = detail::ToLowerAscii(u);
+    if (low.find('@') != std::string::npos || low.find("..") != std::string::npos ||
+        low.find("%2e") != std::string::npos) {
+        return false;
+    }
+    if (low.rfind(kOfficialRepoHttpsPrefix, 0) != 0) return false;
+    detail::ParsedUrl pu = detail::ParseUrl(u);
+    return pu.valid && pu.is_https && detail::ToLowerAscii(pu.host) == "github.com" && pu.port == 443;
+}
+
 std::string BuildCanonicalUpdatePayload(const std::string& version, const std::string& sha256_lower, uint64_t size) {
     return "BistuLink-Update-v1\nversion=" + detail::Trim(version) +
            "\nsha256=" + detail::ToLowerAscii(detail::Trim(sha256_lower)) +
            "\nsize=" + std::to_string(size);
+}
+
+std::string BuildCanonicalUpdatePayloadV2(const UpdateManifest& m) {
+    return "BistuLink-Update-v2\nversion=" + detail::Trim(m.version) +
+           "\nsha256=" + detail::ToLowerAscii(detail::Trim(m.sha256)) +
+           "\nsize=" + std::to_string(m.size) +
+           "\ndownload_url=" + detail::Trim(m.download_url) +
+           "\nmirror_url=" + detail::Trim(m.mirror_url) +
+           "\nrelease_url=" + detail::Trim(m.release_url) +
+           "\nnotes=" + detail::Trim(m.notes);
 }
 
 bool ComputeSha256Hex(const uint8_t* data, size_t len, std::string& out_hex) {
@@ -401,11 +438,12 @@ bool ComputeSha256Hex(const uint8_t* data, size_t len, std::string& out_hex) {
     return true;
 }
 
-bool ComputeFileSha256Hex(const std::wstring& path, std::string& out_hex, uint64_t* out_size) {
+bool ComputeHandleSha256Hex(HANDLE hf, std::string& out_hex, uint64_t* out_size) {
     out_hex.clear();
     if (out_size) *out_size = 0;
-    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hf == INVALID_HANDLE_VALUE) return false;
+    if (hf == INVALID_HANDLE_VALUE || !hf) return false;
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(hf, zero, nullptr, FILE_BEGIN)) return false;
 
     BCRYPT_ALG_HANDLE hAlg = nullptr;
     BCRYPT_HASH_HANDLE hHash = nullptr;
@@ -433,6 +471,34 @@ bool ComputeFileSha256Hex(const std::wstring& path, std::string& out_hex, uint64
         }
         BCryptCloseAlgorithmProvider(hAlg, 0);
     }
+    return ok;
+}
+
+bool VerifyPeX64HeaderHandle(HANDLE hf) {
+    if (hf == INVALID_HANDLE_VALUE || !hf) return false;
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(hf, zero, nullptr, FILE_BEGIN)) return false;
+    uint8_t head[1024]{};
+    DWORD got = 0;
+    if (!ReadFile(hf, head, sizeof(head), &got, nullptr) || got < 64) return false;
+    if (head[0] != 'M' || head[1] != 'Z') return false;
+    uint32_t pe_off = 0;
+    std::memcpy(&pe_off, head + 60, sizeof(pe_off));
+    if (pe_off < 64 || pe_off + 6 > got) return false;
+    uint16_t machine = 0;
+    std::memcpy(&machine, head + pe_off + 4, sizeof(machine));
+    return (head[pe_off] == 'P' && head[pe_off + 1] == 'E' &&
+            head[pe_off + 2] == 0 && head[pe_off + 3] == 0 &&
+            machine == 0x8664 /* IMAGE_FILE_MACHINE_AMD64 */);
+}
+
+bool ComputeFileSha256Hex(const std::wstring& path, std::string& out_hex, uint64_t* out_size) {
+    out_hex.clear();
+    if (out_size) *out_size = 0;
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    bool ok = ComputeHandleSha256Hex(hf, out_hex, out_size);
     CloseHandle(hf);
     return ok;
 }
@@ -490,6 +556,7 @@ bool ParseUpdateManifestJson(const std::string& json_text, UpdateManifest& out_m
     out_manifest.size = sz_str.empty() ? 0ULL : std::strtoull(sz_str.c_str(), nullptr, 10);
     out_manifest.notes = detail::Trim(GetJsonVal(kv, "notes"));
     out_manifest.signature_hex = detail::ToLowerAscii(detail::Trim(GetJsonVal(kv, "signature")));
+    out_manifest.signature_v2_hex = detail::ToLowerAscii(detail::Trim(GetJsonVal(kv, "signature_v2")));
 
     if (out_manifest.version.empty() || out_manifest.sha256.size() != 64 || out_manifest.size == 0) {
         if (out_err) *out_err = "更新清单缺少关键字段";
@@ -518,43 +585,41 @@ bool VerifyUpdateManifest(const UpdateManifest& m, std::string* out_err, const s
         if (out_err) *out_err = "更新清单 SHA-256 格式无效";
         return false;
     }
-    if (!IsSafeHttpsUrl(m.download_url) || !IsSafeHttpsUrl(m.release_url)) {
-        if (out_err) *out_err = "更新链接必须为合法 HTTPS 地址";
+    if (!IsSafeHttpsUrl(m.download_url)) {
+        if (out_err) *out_err = "更新下载链接必须为合法 HTTPS 地址";
+        return false;
+    }
+    if (!IsOfficialReleaseUrl(m.release_url)) {
+        if (out_err) *out_err = "更新发布页链接不在官方仓库域名白名单内";
         return false;
     }
     if (!m.mirror_url.empty() && !IsSafeHttpsUrl(m.mirror_url)) {
         if (out_err) *out_err = "备用镜像链接必须为合法 HTTPS 地址";
         return false;
     }
-    std::string payload = BuildCanonicalUpdatePayload(m.version, m.sha256, m.size);
-    if (!VerifyUpdateSignatureHex(payload, m.signature_hex, pub_xy_hex)) {
+    // 强制同时校验 v1（二进制摘要）与 v2（全字段含 release_url/download_url/mirror_url/notes）ECDSA 签名
+    std::string payload_v1 = BuildCanonicalUpdatePayload(m.version, m.sha256, m.size);
+    if (!VerifyUpdateSignatureHex(payload_v1, m.signature_hex, pub_xy_hex)) {
         if (out_err) *out_err = "数字签名校验未通过（可能被劫持或篡改）";
+        return false;
+    }
+    if (m.signature_v2_hex.empty()) {
+        if (out_err) *out_err = "更新清单缺少全字段 v2 签名，已拒绝（防元数据篡改）";
+        return false;
+    }
+    std::string payload_v2 = BuildCanonicalUpdatePayloadV2(m);
+    if (!VerifyUpdateSignatureHex(payload_v2, m.signature_v2_hex, pub_xy_hex)) {
+        if (out_err) *out_err = "全字段数字签名 (v2) 校验未通过，已拦截篡改清单";
         return false;
     }
     return true;
 }
 
 bool VerifyPeX64Header(const std::wstring& exe_path) {
-    HANDLE hf = CreateFileW(exe_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE hf = CreateFileW(exe_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf == INVALID_HANDLE_VALUE) return false;
-    uint8_t head[1024]{};
-    DWORD got = 0;
-    bool ok = false;
-    if (ReadFile(hf, head, sizeof(head), &got, nullptr) && got >= 64) {
-        if (head[0] == 'M' && head[1] == 'Z') {
-            uint32_t pe_off = 0;
-            std::memcpy(&pe_off, head + 60, sizeof(pe_off));
-            if (pe_off >= 64 && pe_off + 6 <= got) {
-                uint16_t machine = 0;
-                std::memcpy(&machine, head + pe_off + 4, sizeof(machine));
-                if (head[pe_off] == 'P' && head[pe_off + 1] == 'E' &&
-                    head[pe_off + 2] == 0 && head[pe_off + 3] == 0 &&
-                    machine == 0x8664 /* IMAGE_FILE_MACHINE_AMD64 */) {
-                    ok = true;
-                }
-            }
-        }
-    }
+    bool ok = VerifyPeX64HeaderHandle(hf);
     CloseHandle(hf);
     return ok;
 }
@@ -626,8 +691,6 @@ UpdateCheckResult CheckForUpdate(bool manual) {
         return res;
     }
 
-    MarkUpdateCheckedNow();
-
     UpdateManifest m;
     std::string verr;
     if (!ParseUpdateManifestJson(raw_json, m, &verr) || !VerifyUpdateManifest(m, &verr)) {
@@ -636,6 +699,9 @@ UpdateCheckResult CheckForUpdate(bool manual) {
         WriteLog(res.message, "WARN");
         return res;
     }
+
+    // 仅在清单解析与双签名均校验通过后，才记录已检查时间戳（防止被劫持/残缺响应白白吃掉 24h 节流窗口）
+    MarkUpdateCheckedNow();
 
     res.ok = true;
     res.manifest = m;
@@ -662,10 +728,12 @@ UpdateCheckResult CheckForUpdate(bool manual) {
 
 UpdateApplyResult DownloadVerifyAndPrepareUpdate(const UpdateManifest& m,
                                                  std::wstring& out_staged_path,
-                                                 UpdateProgressCallback on_progress) {
+                                                 UpdateProgressCallback on_progress,
+                                                 HANDLE* out_lock_handle) {
     UpdateApplyResult res;
-    res.release_url = m.release_url;
+    res.release_url = IsOfficialReleaseUrl(m.release_url) ? m.release_url : "";
     out_staged_path.clear();
+    if (out_lock_handle) *out_lock_handle = INVALID_HANDLE_VALUE;
 
     std::string verr;
     if (!VerifyUpdateManifest(m, &verr)) {
@@ -719,56 +787,115 @@ UpdateApplyResult DownloadVerifyAndPrepareUpdate(const UpdateManifest& m,
 
     if (on_progress) on_progress(100, "验签与完整性校验中…");
 
+    // 以 GENERIC_READ | DELETE + 仅 FILE_SHARE_READ（绝不共享写也不共享删/改名）锁定 .new 内核文件对象：
+    // 外部同权限进程既无法覆写也无法 rename/delete 做路径掉包；后续由本进程直接按句柄 FileRenameInfo 原子改名
+    HANDLE hLock = CreateFileW(staged.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hLock == INVALID_HANDLE_VALUE) {
+        DeleteFileW(staged.c_str());
+        res.message = "锁定待校验更新文件失败。";
+        return res;
+    }
+
+    auto fail_cleanup = [&](const std::string& msg, const char* log_level) -> UpdateApplyResult {
+        CloseHandle(hLock);
+        DeleteFileW(staged.c_str());
+        res.message = msg;
+        if (log_level) WriteLog(res.message, log_level);
+        return res;
+    };
+
     std::string actual_sha;
     uint64_t actual_size = 0;
-    if (!ComputeFileSha256Hex(staged, actual_sha, &actual_size)) {
-        DeleteFileW(staged.c_str());
-        res.message = "读取下载文件哈希失败。";
-        return res;
+    if (!ComputeHandleSha256Hex(hLock, actual_sha, &actual_size)) {
+        return fail_cleanup("读取下载文件哈希失败。", nullptr);
     }
     if (actual_size != m.size || detail::ToLowerAscii(actual_sha) != m.sha256) {
-        DeleteFileW(staged.c_str());
-        res.message = "文件 SHA-256 完整性校验失败，已自动拦截删除。";
-        WriteLog(res.message, "ERROR");
-        return res;
+        return fail_cleanup("文件 SHA-256 完整性校验失败，已自动拦截删除。", "ERROR");
     }
 
-    std::string payload = BuildCanonicalUpdatePayload(m.version, actual_sha, actual_size);
-    if (!VerifyUpdateSignatureHex(payload, m.signature_hex)) {
-        DeleteFileW(staged.c_str());
-        res.message = "ECDSA 数字签名校验未通过，已拦截更新。";
-        WriteLog(res.message, "ERROR");
-        return res;
+    std::string payload_v1 = BuildCanonicalUpdatePayload(m.version, actual_sha, actual_size);
+    if (!VerifyUpdateSignatureHex(payload_v1, m.signature_hex)) {
+        return fail_cleanup("ECDSA 数字签名校验未通过，已拦截更新。", "ERROR");
     }
 
-    if (!VerifyPeX64Header(staged)) {
-        DeleteFileW(staged.c_str());
-        res.message = "下载文件不是有效的 Windows x64 可执行文件，已拦截。";
-        WriteLog(res.message, "ERROR");
-        return res;
+    UpdateManifest verified_m = m;
+    verified_m.sha256 = detail::ToLowerAscii(actual_sha);
+    verified_m.size = actual_size;
+    if (!VerifyUpdateSignatureHex(BuildCanonicalUpdatePayloadV2(verified_m), m.signature_v2_hex)) {
+        return fail_cleanup("ECDSA 全字段签名 (v2) 校验未通过，已拦截更新。", "ERROR");
+    }
+
+    if (!VerifyPeX64HeaderHandle(hLock)) {
+        return fail_cleanup("下载文件不是有效的 Windows x64 可执行文件，已拦截。", "ERROR");
     }
 
     out_staged_path = staged;
+    if (out_lock_handle) {
+        *out_lock_handle = hLock;
+    } else {
+        CloseHandle(hLock);
+    }
     res.ok = true;
     res.message = "校验通过，准备重启到 v" + m.version;
     return res;
 }
 
+bool RenameLockedFileByHandle(HANDLE hFile, const std::wstring& new_full_path,
+                              bool replace_if_exists, DWORD* out_err) {
+    if (out_err) *out_err = 0;
+    if (!hFile || hFile == INVALID_HANDLE_VALUE || new_full_path.empty()) {
+        if (out_err) *out_err = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    const size_t name_bytes = new_full_path.size() * sizeof(wchar_t);
+    const size_t total_bytes = offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t);
+    std::vector<uint8_t> buf(total_bytes, 0);
+    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+    info->ReplaceIfExists = replace_if_exists ? TRUE : FALSE;
+    info->RootDirectory = nullptr;
+    info->FileNameLength = static_cast<DWORD>(name_bytes);
+    std::memcpy(info->FileName, new_full_path.c_str(), name_bytes + sizeof(wchar_t));
+    if (!SetFileInformationByHandle(hFile, FileRenameInfo, info, static_cast<DWORD>(buf.size()))) {
+        if (out_err) *out_err = GetLastError();
+        return false;
+    }
+    return true;
+}
+
 bool SwapAndLaunchUpdatedExe(const std::wstring& staged_new_path,
                              const std::wstring& target_exe_path,
-                             std::string& out_err) {
+                             std::string& out_err,
+                             HANDLE* in_out_lock_handle) {
     out_err.clear();
+    auto has_lock = [&]() -> bool {
+        return in_out_lock_handle && *in_out_lock_handle != INVALID_HANDLE_VALUE && *in_out_lock_handle != nullptr;
+    };
+    auto release_lock = [&]() {
+        if (has_lock()) {
+            CloseHandle(*in_out_lock_handle);
+            *in_out_lock_handle = INVALID_HANDLE_VALUE;
+        }
+    };
+
     std::wstring old_path = target_exe_path + L".old";
     DeleteFileW(old_path.c_str());
 
-    // Windows 原生允许重命名正在运行的 .exe，全程无需 .bat / cmd 黑框
+    // 1. 重命名当前正在运行的旧 exe 为 .old
     if (!MoveFileExW(target_exe_path.c_str(), old_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        release_lock();
         out_err = "无法重命名当前程序文件 (err=" + std::to_string(GetLastError()) + ")";
         return false;
     }
 
-    if (!MoveFileExW(staged_new_path.c_str(), target_exe_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DWORD e = GetLastError();
+    // 2. 直接按已验签锁死的内核文件句柄执行 FileRenameInfo 原子改名（彻底免疫外部路径 rename 掉包）
+    DWORD rename_err = 0;
+    bool moved_new = has_lock()
+        ? RenameLockedFileByHandle(*in_out_lock_handle, target_exe_path, true, &rename_err)
+        : (MoveFileExW(staged_new_path.c_str(), target_exe_path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0);
+    if (!moved_new) {
+        DWORD e = has_lock() ? rename_err : GetLastError();
+        release_lock();
         MoveFileExW(old_path.c_str(), target_exe_path.c_str(), MOVEFILE_REPLACE_EXISTING);
         out_err = "无法部署新版程序 (err=" + std::to_string(e) + ")，已自动回滚旧版。";
         return false;
@@ -778,18 +905,25 @@ bool SwapAndLaunchUpdatedExe(const std::wstring& staged_new_path,
     std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
     cmd_buf.push_back(L'\0');
 
+    // 3. 持续持 FILE_SHARE_READ 锁直至 CreateProcessW 加载启动完成，防止替换后至拉起前被篡改
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(target_exe_path.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
                         0, nullptr, nullptr, &si, &pi)) {
         DWORD e = GetLastError();
-        MoveFileExW(target_exe_path.c_str(), staged_new_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (has_lock()) {
+            RenameLockedFileByHandle(*in_out_lock_handle, staged_new_path, true);
+            release_lock();
+        } else {
+            MoveFileExW(target_exe_path.c_str(), staged_new_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
         MoveFileExW(old_path.c_str(), target_exe_path.c_str(), MOVEFILE_REPLACE_EXISTING);
         out_err = "启动新版本失败 (err=" + std::to_string(e) + ")，已自动回滚旧版。";
         return false;
     }
 
+    release_lock();
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     WriteLog("已完成原地热更新替换并拉起新版本进程。");

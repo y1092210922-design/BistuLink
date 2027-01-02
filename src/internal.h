@@ -59,16 +59,21 @@ struct AuthServer {
 // Shared paths & synchronization
 extern std::wstring g_exe_path;
 extern std::wstring g_data_dir;
+extern std::wstring g_local_data_dir;
 extern std::wstring g_config_path;
 extern std::wstring g_log_path;
 extern std::wstring g_log_old_path;
 extern std::wstring g_cache_path;
 extern std::mutex g_auth_mutex;
 extern std::atomic<bool> g_shutdown_requested;
+extern std::atomic<bool> g_manual_logout_pause_active;
 
-// Interruptible shutdown-aware sleep & test hooks
+// Interruptible shutdown-aware sleep, WinHTTP abort & test hooks
 void ResetShutdownFlag();
 void SignalShutdownFlag();
+void RegisterActiveWinHttpHandle(void* handle);
+bool UnregisterActiveWinHttpHandle(void* handle);
+void AbortActiveWinHttpHandles();
 bool InterruptibleSleepMs(DWORD ms);
 void SetLoopbackTestMode(bool enable);
 bool IsLoopbackTestMode();

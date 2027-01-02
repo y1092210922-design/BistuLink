@@ -19,6 +19,7 @@ namespace bistulink {
 
 namespace detail {
 std::atomic<bool> g_shutdown_requested{false};
+std::atomic<bool> g_manual_logout_pause_active{false};
 }
 
 namespace {
@@ -93,7 +94,8 @@ ULONGLONG ComputeOfflinePollBackoffMs(int streak) {
 
 void ApplyActionResultToSnapshot(RuntimeSnapshot& snap, const ActionResult& ar,
                                  const Config& cfg, int& consecutive_fail,
-                                 bool& auth_paused, std::string& pause_reason) {
+                                 bool& auth_paused, AuthPauseKind& pause_kind,
+                                 std::string& pause_reason) {
     snap.net = GetActiveCampusIdentity();
     snap.portal_ip = detail::ReadCachedPortalIp(detail::ParseUrl(cfg.portal_url).host);
     snap.auto_start_enabled = IsAutoStartEnabled();
@@ -101,11 +103,14 @@ void ApplyActionResultToSnapshot(RuntimeSnapshot& snap, const ActionResult& ar,
     if (ar.ok) {
         consecutive_fail = 0;
         auth_paused = false;
+        pause_kind = AuthPauseKind::None;
         pause_reason.clear();
+        detail::g_manual_logout_pause_active.store(false);
         snap.state = ConnState::Online;
         snap.state_text = "已在线";
         snap.last_action = ar.message;
         snap.auth_paused = false;
+        snap.auth_pause_kind = AuthPauseKind::None;
         snap.auth_pause_reason.clear();
         snap.untrusted_portal_host.clear();
         snap.untrusted_portal_url.clear();
@@ -114,11 +119,13 @@ void ApplyActionResultToSnapshot(RuntimeSnapshot& snap, const ActionResult& ar,
 
     if (ar.untrusted_portal) {
         auth_paused = true;
+        pause_kind = AuthPauseKind::UntrustedPortal;
         pause_reason = ar.message;
         snap.state = ConnState::Offline;
         snap.state_text = "发现未信任门户";
         snap.last_action = ar.message;
         snap.auth_paused = true;
+        snap.auth_pause_kind = pause_kind;
         snap.auth_pause_reason = pause_reason;
         snap.untrusted_portal_host = ar.untrusted_host;
         snap.untrusted_portal_url = ar.untrusted_url;
@@ -130,6 +137,7 @@ void ApplyActionResultToSnapshot(RuntimeSnapshot& snap, const ActionResult& ar,
 
     if (ar.deterministic_auth_error) {
         auth_paused = true;
+        pause_kind = AuthPauseKind::FatalCredential;
         pause_reason = ar.message;
         consecutive_fail = std::max(1, cfg.retry_max);
     } else {
@@ -137,6 +145,7 @@ void ApplyActionResultToSnapshot(RuntimeSnapshot& snap, const ActionResult& ar,
         int limit = std::max(1, cfg.retry_max);
         if (consecutive_fail >= limit) {
             auth_paused = true;
+            pause_kind = AuthPauseKind::RetryExhausted;
             pause_reason = "连续认证失败达到上限(" + std::to_string(limit) + "次)，已暂停自动重试（请检查账号/网费后手动重试）。";
             WriteLog(pause_reason, "WARN");
         }
@@ -146,6 +155,7 @@ void ApplyActionResultToSnapshot(RuntimeSnapshot& snap, const ActionResult& ar,
     snap.state_text = auth_paused ? "认证已暂停" : "未连接";
     snap.last_action = ar.message;
     snap.auth_paused = auth_paused;
+    snap.auth_pause_kind = auth_paused ? pause_kind : AuthPauseKind::None;
     snap.auth_pause_reason = pause_reason;
 }
 
@@ -169,6 +179,7 @@ void DaemonThreadMain() {
     int consecutive_fail = 0;
     int offline_poll_streak = 0;
     bool auth_paused = false;
+    AuthPauseKind pause_kind = AuthPauseKind::None;
     std::string pause_reason;
 
     NetIdentity last_nic = GetActiveCampusIdentity();
@@ -196,7 +207,7 @@ void DaemonThreadMain() {
         snap.last_action = "启动检测到未联网，正在自动认证";
         PublishSnapshot(snap);
         ActionResult ar = CheckOrConnectOnce(cfg, false, &init_ncsi);
-        ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_reason);
+        ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_kind, pause_reason);
         PublishSnapshot(snap);
     } else {
         snap.state = ConnState::Offline;
@@ -227,12 +238,15 @@ void DaemonThreadMain() {
             consecutive_fail = 0;
             offline_poll_streak = 0;
             auth_paused = true;
+            pause_kind = AuthPauseKind::ManualLogout;
+            detail::g_manual_logout_pause_active.store(true);
             pause_reason = reason.empty() ? "已手动注销校园网（自动重连已暂停）" : reason;
             detail::ResetHijackStreak();
             snap.state = ConnState::Offline;
             snap.state_text = "已手动注销";
             snap.last_action = pause_reason;
             snap.auth_paused = true;
+            snap.auth_pause_kind = pause_kind;
             snap.auth_pause_reason = pause_reason;
             snap.untrusted_portal_host.clear();
             snap.untrusted_portal_url.clear();
@@ -253,6 +267,8 @@ void DaemonThreadMain() {
             consecutive_fail = 0;
             offline_poll_streak = 0;
             auth_paused = false;
+            pause_kind = AuthPauseKind::None;
+            detail::g_manual_logout_pause_active.store(false);
             pause_reason.clear();
             detail::ResetHijackStreak();
             snap.net = GetActiveCampusIdentity();
@@ -261,13 +277,14 @@ void DaemonThreadMain() {
             snap.state_text = "正在检测…";
             snap.last_action = "配置已保存，正在执行物理直连检测";
             snap.auth_paused = false;
+            snap.auth_pause_kind = AuthPauseKind::None;
             snap.auth_pause_reason.clear();
             snap.untrusted_portal_host.clear();
             snap.untrusted_portal_url.clear();
             PublishSnapshot(snap);
 
             ActionResult ar = CheckOrConnectOnce(cfg, false);
-            ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_reason);
+            ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_kind, pause_reason);
             PublishSnapshot(snap);
             if (save_cb) save_cb(ar);
             next_login_retry = ar.ok ? 0ULL : (GetTickCount64() + 30000ULL);
@@ -279,9 +296,12 @@ void DaemonThreadMain() {
             consecutive_fail = 0;
             offline_poll_streak = 0;
             auth_paused = false;
+            pause_kind = AuthPauseKind::None;
+            detail::g_manual_logout_pause_active.store(false);
             pause_reason.clear();
             detail::ResetHijackStreak();
             snap.auth_paused = false;
+            snap.auth_pause_kind = AuthPauseKind::None;
             snap.auth_pause_reason.clear();
             snap.untrusted_portal_host.clear();
             snap.untrusted_portal_url.clear();
@@ -293,9 +313,11 @@ void DaemonThreadMain() {
         int mreq = g_manual_req.exchange(0);
         if (mreq > 0) {
             bool force = (mreq == 2);
-            if (force || detail::ContainsI(pause_reason, "手动注销")) {
+            if (force || pause_kind == AuthPauseKind::ManualLogout) {
                 consecutive_fail = 0;
                 auth_paused = false;
+                pause_kind = AuthPauseKind::None;
+                detail::g_manual_logout_pause_active.store(false);
                 pause_reason.clear();
                 detail::ResetHijackStreak();
             }
@@ -308,7 +330,7 @@ void DaemonThreadMain() {
             PublishSnapshot(snap);
 
             ActionResult ar = CheckOrConnectOnce(cfg, force);
-            ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_reason);
+            ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_kind, pause_reason);
             PublishSnapshot(snap);
             next_login_retry = ar.ok ? 0ULL : (GetTickCount64() + 30000ULL);
             next_poll = GetTickCount64() + (ar.ok ? poll_ms : ComputeOfflinePollBackoffMs(offline_poll_streak));
@@ -344,12 +366,16 @@ void DaemonThreadMain() {
             offline_poll_streak = 0;
 
             if (switched) {
-                // 切换物理网卡/热点时解除旧网络上的陌生门户拦截与非密码类熔断
-                if (!snap.untrusted_portal_host.empty() || !detail::ContainsI(pause_reason, "密码")) {
+                // 切换物理网卡/热点时解除旧网络上的陌生门户拦截、手动注销暂停与重试上限；
+                // 但确定性凭据错（FatalCredential，含中英文密码错误）绝不因切网自动解锁以防锁号！
+                if (pause_kind != AuthPauseKind::FatalCredential) {
                     consecutive_fail = 0;
                     auth_paused = false;
+                    pause_kind = AuthPauseKind::None;
+                    detail::g_manual_logout_pause_active.store(false);
                     pause_reason.clear();
                     snap.auth_paused = false;
+                    snap.auth_pause_kind = AuthPauseKind::None;
                     snap.auth_pause_reason.clear();
                     snap.untrusted_portal_host.clear();
                     snap.untrusted_portal_url.clear();
@@ -375,17 +401,20 @@ void DaemonThreadMain() {
                 if (switched || resumed) FlushSystemDnsCache();
                 consecutive_fail = 0;
                 auth_paused = false;
+                pause_kind = AuthPauseKind::None;
+                detail::g_manual_logout_pause_active.store(false);
                 pause_reason.clear();
                 snap.state = ConnState::Online;
                 snap.state_text = "已在线";
                 snap.auth_paused = false;
+                snap.auth_pause_kind = AuthPauseKind::None;
                 snap.auth_pause_reason.clear();
                 snap.untrusted_portal_host.clear();
                 snap.untrusted_portal_url.clear();
                 snap.last_action = switched ? ("已切换至 " + cur.adapter_name + "，物理直连正常") : "物理口 HTTPS 直连正常";
                 PublishSnapshot(snap);
                 next_poll = GetTickCount64() + poll_ms;
-            } else if (cfg.auto_reconnect && cfg.has_saved_config && !auth_paused) {
+            } else if (cfg.auto_reconnect && cfg.has_saved_config && !auth_paused && !g_user_pause_req.load()) {
                 WriteLog("当前出口 " + cur.adapter_name + " (" + cur.ip + ") 外网检测未通过（" + net_err + "），触发自动认证。", "WARN");
                 snap.state = ConnState::Reconnecting;
                 snap.state_text = "重连中…";
@@ -393,13 +422,15 @@ void DaemonThreadMain() {
                 PublishSnapshot(snap);
 
                 ActionResult ar = CheckOrConnectOnce(cfg, false, &ncsi);
-                ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_reason);
-                PublishSnapshot(snap);
+                if (!g_user_pause_req.load()) {
+                    ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_kind, pause_reason);
+                    PublishSnapshot(snap);
+                }
                 next_login_retry = ar.ok ? 0ULL : (GetTickCount64() + 30000ULL);
                 next_poll = GetTickCount64() + (ar.ok ? poll_ms : ComputeOfflinePollBackoffMs(offline_poll_streak));
             } else {
                 snap.state = ConnState::Offline;
-                snap.state_text = auth_paused ? "认证已暂停" : "未认证";
+                snap.state_text = auth_paused ? (pause_kind == AuthPauseKind::ManualLogout ? "已手动注销" : "认证已暂停") : "未认证";
                 snap.last_action = auth_paused ? pause_reason : (cur.adapter_name + " 无法上网");
                 PublishSnapshot(snap);
                 next_poll = GetTickCount64() + ComputeOfflinePollBackoffMs(++offline_poll_streak);
@@ -421,11 +452,14 @@ void DaemonThreadMain() {
                 consecutive_fail = 0;
                 if (snap.state != ConnState::Online || auth_paused) {
                     auth_paused = false;
+                    pause_kind = AuthPauseKind::None;
+                    detail::g_manual_logout_pause_active.store(false);
                     pause_reason.clear();
                     snap.state = ConnState::Online;
                     snap.state_text = "已在线";
                     snap.last_action = "网络已恢复在线";
                     snap.auth_paused = false;
+                    snap.auth_pause_kind = AuthPauseKind::None;
                     snap.auth_pause_reason.clear();
                     snap.untrusted_portal_host.clear();
                     snap.untrusted_portal_url.clear();
@@ -435,15 +469,18 @@ void DaemonThreadMain() {
                 next_login_retry = 0ULL;
                 next_poll = GetTickCount64() + poll_ms;
             } else if (snap.state != ConnState::Online) {
-                if (cfg.auto_reconnect && cfg.has_saved_config && !auth_paused && GetTickCount64() >= next_login_retry) {
+                if (cfg.auto_reconnect && cfg.has_saved_config && !auth_paused &&
+                    !g_user_pause_req.load() && GetTickCount64() >= next_login_retry) {
                     WriteLog("离线周期重试：物理直连仍受限（" + poll_err + "），重新尝试认证。", "WARN");
                     snap.state = ConnState::Reconnecting;
                     snap.state_text = "重连中…";
                     snap.last_action = "检测到外网直连仍受限，重新尝试认证";
                     PublishSnapshot(snap);
                     ActionResult ar = CheckOrConnectOnce(cfg, false, &ncsi);
-                    ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_reason);
-                    PublishSnapshot(snap);
+                    if (!g_user_pause_req.load()) {
+                        ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_kind, pause_reason);
+                        PublishSnapshot(snap);
+                    }
                     if (!ar.ok) ++offline_poll_streak;
                     else offline_poll_streak = 0;
                     next_login_retry = ar.ok ? 0ULL : (GetTickCount64() + 30000ULL);
@@ -456,21 +493,23 @@ void DaemonThreadMain() {
                 // 在线态偶发抖动二次复检（可被退出信号立即打断）
                 if (!detail::InterruptibleSleepMs(2000) || !g_daemon_running.load()) break;
                 if (!TestOnline(cfg, 4000, 5000, &poll_err, &ncsi)) {
-                    if (cfg.auto_reconnect && cfg.has_saved_config && !auth_paused) {
+                    if (cfg.auto_reconnect && cfg.has_saved_config && !auth_paused && !g_user_pause_req.load()) {
                         WriteLog("巡检连续两次物理口直连失败（" + poll_err + "），触发自动重连。", "WARN");
                         snap.state = ConnState::Reconnecting;
                         snap.state_text = "断线重连中…";
                         snap.last_action = "检测到外网直连受限，自动重连";
                         PublishSnapshot(snap);
                         ActionResult ar = CheckOrConnectOnce(cfg, false, &ncsi);
-                        ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_reason);
-                        PublishSnapshot(snap);
+                        if (!g_user_pause_req.load()) {
+                            ApplyActionResultToSnapshot(snap, ar, cfg, consecutive_fail, auth_paused, pause_kind, pause_reason);
+                            PublishSnapshot(snap);
+                        }
                         offline_poll_streak = ar.ok ? 0 : 1;
                         next_login_retry = ar.ok ? 0ULL : (GetTickCount64() + 30000ULL);
                         next_poll = GetTickCount64() + (ar.ok ? poll_ms : ComputeOfflinePollBackoffMs(offline_poll_streak));
                     } else {
                         snap.state = ConnState::Offline;
-                        snap.state_text = auth_paused ? "认证已暂停" : "未连接";
+                        snap.state_text = auth_paused ? (pause_kind == AuthPauseKind::ManualLogout ? "已手动注销" : "认证已暂停") : "未连接";
                         snap.last_action = auth_paused ? pause_reason : "当前出口无法上网";
                         PublishSnapshot(snap);
                         next_poll = GetTickCount64() + ComputeOfflinePollBackoffMs(++offline_poll_streak);
@@ -794,6 +833,7 @@ void ResetShutdownFlag() {
 void SignalShutdownFlag() {
     g_shutdown_requested.store(true);
     if (g_shutdown_event) SetEvent(g_shutdown_event);
+    AbortActiveWinHttpHandles();
 }
 
 bool InterruptibleSleepMs(DWORD ms) {
@@ -864,6 +904,7 @@ void UpdateDaemonConfigAndCheck(const Config& cfg, ActionCallback on_done) {
 }
 
 void PauseAuthByUser(const std::string& reason) {
+    detail::g_manual_logout_pause_active.store(true);
     RuntimeSnapshot snap;
     {
         std::lock_guard<std::mutex> lk(g_daemon_mutex);
@@ -874,6 +915,7 @@ void PauseAuthByUser(const std::string& reason) {
     snap.state_text = "已手动注销";
     snap.last_action = reason.empty() ? "已手动注销校园网（自动重连已暂停）" : reason;
     snap.auth_paused = true;
+    snap.auth_pause_kind = AuthPauseKind::ManualLogout;
     snap.auth_pause_reason = snap.last_action;
     snap.untrusted_portal_host.clear();
     snap.untrusted_portal_url.clear();
@@ -905,33 +947,51 @@ void EnqueueUiWorkerTask(std::function<void()> task) {
     g_worker_cv.notify_one();
 }
 
-void StopDaemon() {
-    // 0. 第一时间置退出标志并唤醒所有等待/Socket，确保退出与关机在 ~300ms 内完成 [AUD-08]
+bool StopDaemon() {
+    // 0. 第一时间置退出标志、唤醒所有等待并强行关闭活动 WinHTTP 句柄，确保退出与关机不阻塞
     detail::SignalShutdownFlag();
     bool was_running = g_daemon_running.exchange(false);
     if (g_wake_event) SetEvent(g_wake_event);
 
-    // 1. 停止受控 UI 后台队列并等待完成
+    bool all_clean = true;
+    auto join_with_timeout = [&](std::thread& th, DWORD timeout_ms, const char* name) {
+        if (!th.joinable()) return;
+        HANDLE h = static_cast<HANDLE>(th.native_handle());
+        if (h && WaitForSingleObject(h, timeout_ms) == WAIT_TIMEOUT) {
+            WriteLog(std::string("退出等待线程超时，保留内核事件交由系统进程退出统一回收: ") + name, "WARN");
+            all_clean = false;
+            th.detach();
+            return;
+        }
+        th.join();
+    };
+
+    // 1. 停止受控 UI 后台队列并限时等待完成
     {
         std::lock_guard<std::mutex> lk(g_worker_mutex);
         g_worker_running = false;
         g_worker_queue.clear();
     }
     g_worker_cv.notify_all();
-    if (g_worker_thread.joinable()) g_worker_thread.join();
+    join_with_timeout(g_worker_thread, 1500, "UiWorker");
 
-    // 2. 等待守护线程退出
-    if (was_running && g_daemon_thread.joinable()) {
-        g_daemon_thread.join();
+    // 2. 限时等待守护线程退出
+    if (was_running) {
+        join_with_timeout(g_daemon_thread, 1500, "DaemonThread");
     }
-    if (g_wake_event) {
-        CloseHandle(g_wake_event);
-        g_wake_event = nullptr;
+
+    // 仅在全部线程干净退出时才关闭全局事件句柄；若有超时 detach 线程，绝不提前 CloseHandle 避免句柄悬空/UAF
+    if (all_clean) {
+        if (g_wake_event) {
+            CloseHandle(g_wake_event);
+            g_wake_event = nullptr;
+        }
+        if (g_shutdown_event) {
+            CloseHandle(g_shutdown_event);
+            g_shutdown_event = nullptr;
+        }
     }
-    if (g_shutdown_event) {
-        CloseHandle(g_shutdown_event);
-        g_shutdown_event = nullptr;
-    }
+    return all_clean;
 }
 
 RuntimeSnapshot GetCurrentSnapshot() {
@@ -975,7 +1035,13 @@ std::string BuildUiStateJson(const Config& cfg, const RuntimeSnapshot& snap, boo
         << "\"port\":" << cfg.port << ","
         << "\"portFallback\":" << cfg.port_fallback << ","
         << "\"autoReconnect\":" << (cfg.auto_reconnect ? "true" : "false") << ","
-        << "\"autoStart\":" << (IsAutoStartEnabled() ? "true" : "false")
+        << "\"autoStart\":" << (IsAutoStartEnabled() ? "true" : "false") << ","
+        << "\"trustedPortalHosts\":[";
+    for (size_t i = 0; i < cfg.trusted_portal_hosts.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "\"" << JsonEscape(cfg.trusted_portal_hosts[i]) << "\"";
+    }
+    oss << "]"
         << "},"
         << "\"logs\":[";
     auto logs = ReadRecentLogs(8);

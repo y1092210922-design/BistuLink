@@ -1,10 +1,11 @@
 {
-  "version": "1.2.1",
-  "release_url": "https://github.com/y1092210922-design/BistuLink/releases/tag/v1.2.1",
-  "download_url": "https://github.com/y1092210922-design/BistuLink/releases/download/v1.2.1/BistuLink.exe",
+  "version": "1.2.2",
+  "release_url": "https://github.com/y1092210922-design/BistuLink/releases/tag/v1.2.2",
+  "download_url": "https://github.com/y1092210922-design/BistuLink/releases/download/v1.2.2/BistuLink.exe",
   "mirror_url": "",
-  "sha256": "dc0e53978ac8782bfc328a2fbfa1e9d6b51e336b9f8141be5f1afdedb7c8743b",
-  "size": 694272,
-  "notes": "全新极简托盘菜单、显示 Wi-Fi 名称、切网秒清 DNS 与零白屏开窗",
-  "signature": "aadfc2fd0b756ca9ed40cd61b73ef3029c0dcf9bde179ae7c50c36fab3868cfacd8ddf927b57013894e90662d3517798ec40b82465bac9ed82665d02ec0b49c3"
+  "sha256": "d63ea6c8aae46e2c09c407dedcc09f47c2b20c906a5deff3f00df35cb2ef8483",
+  "size": 719872,
+  "notes": "优化公共 Wi-Fi 防护与更新安全，修复几处已知问题",
+  "signature": "c98785b8d1aed7b9e52054bd029d6a7c02e9f6a2a974661f2b4008c0a27e9ec6a30d8402550dc78eb2220dc460eafb7f0bd09edb4c8d979b2bfcaca8e4e6b15f",
+  "signature_v2": "c955a90184bb980ac9a5bcf18c2a70810c2237c12938ba295bc3b41577d76c9e430dacdf6f315f39623325de9823c0a1276a0ad0ce6f79255f409f1899e5c8fd"
 }

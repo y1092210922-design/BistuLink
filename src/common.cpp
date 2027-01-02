@@ -20,6 +20,7 @@ namespace detail {
 
 std::wstring g_exe_path;
 std::wstring g_data_dir;
+std::wstring g_local_data_dir;
 std::wstring g_config_path;
 std::wstring g_log_path;
 std::wstring g_log_old_path;
@@ -646,6 +647,14 @@ void InitCorePaths() {
     }
     CreateDirectoryW(detail::g_data_dir.c_str(), nullptr);
 
+    wchar_t local_appdata[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local_appdata)) && local_appdata[0] != L'\0') {
+        detail::g_local_data_dir = std::wstring(local_appdata) + L"\\BistuLink";
+    } else {
+        detail::g_local_data_dir = detail::g_data_dir;
+    }
+    CreateDirectoryW(detail::g_local_data_dir.c_str(), nullptr);
+
     detail::g_config_path = detail::g_data_dir + L"\\config.json";
     detail::g_log_path = detail::g_data_dir + L"\\bistulink.log";
     detail::g_log_old_path = detail::g_data_dir + L"\\bistulink.log.old";
@@ -655,6 +664,7 @@ void InitCorePaths() {
 namespace detail {
 void SetCorePathsForTest(const std::wstring& data_dir) {
     g_data_dir = data_dir;
+    g_local_data_dir = data_dir;
     CreateDirectoryW(g_data_dir.c_str(), nullptr);
     g_config_path = g_data_dir + L"\\config.json";
     g_log_path = g_data_dir + L"\\bistulink.log";
@@ -664,8 +674,29 @@ void SetCorePathsForTest(const std::wstring& data_dir) {
 } // namespace detail
 
 std::wstring GetDataDir() { return detail::g_data_dir; }
+std::wstring GetLocalDataDir() { return detail::g_local_data_dir.empty() ? detail::g_data_dir : detail::g_local_data_dir; }
 std::wstring GetLogPath() { return detail::g_log_path; }
 std::wstring GetExePath() { return detail::g_exe_path; }
+
+bool IsSafePortalHostName(const std::string& host) {
+    std::string h = detail::Trim(host);
+    if (h.empty() || h.size() > 253) return false;
+    while (!h.empty() && h.back() == '.') h.pop_back();
+    if (h.empty() || h.front() == '.' || h.front() == '-' || h.back() == '-') return false;
+    size_t label_len = 0;
+    for (unsigned char c : h) {
+        if (c == '.') {
+            if (label_len == 0 || label_len > 63) return false;
+            label_len = 0;
+            continue;
+        }
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+        if (!ok) return false;
+        ++label_len;
+        if (label_len > 63) return false;
+    }
+    return label_len > 0;
+}
 
 bool IsSystemDarkMode() {
     HKEY hk = nullptr;

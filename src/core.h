@@ -13,8 +13,8 @@
 #include <utility>
 #include <vector>
 
-#define BISTULINK_VERSION_STR "1.2.1"
-#define BISTULINK_VERSION_WSTR L"1.2.1"
+#define BISTULINK_VERSION_STR "1.2.2"
+#define BISTULINK_VERSION_WSTR L"1.2.2"
 
 namespace bistulink {
 
@@ -74,6 +74,14 @@ enum class ConnState {
     Online = 0,
     Reconnecting = 1,
     Offline = 2
+};
+
+enum class AuthPauseKind {
+    None = 0,
+    ManualLogout = 1,
+    FatalCredential = 2,
+    UntrustedPortal = 3,
+    RetryExhausted = 4
 };
 
 struct Config {
@@ -136,6 +144,7 @@ struct RuntimeSnapshot {
     std::string portal_ip;
     bool auto_start_enabled = false;
     bool auth_paused = false;
+    AuthPauseKind auth_pause_kind = AuthPauseKind::None;
     std::string auth_pause_reason;
     std::string untrusted_portal_host;
     std::string untrusted_portal_url;
@@ -163,6 +172,7 @@ struct ActionResult {
 // Path & Lifecycle
 void InitCorePaths();
 std::wstring GetDataDir();
+std::wstring GetLocalDataDir();
 std::wstring GetLogPath();
 std::wstring GetExePath();
 bool IsSystemDarkMode();
@@ -177,15 +187,18 @@ std::string GetJsonVal(const std::vector<std::pair<std::string, std::string>>& p
 std::string DecodeChunkedBody(const std::string& body);
 bool IsRealLanOrPublicIp(const std::string& ip);
 bool IsValidPhysicalClientIp(const std::string& ip);
+bool IsSafePortalHostName(const std::string& host);
 std::string ExtractRootDomain(const std::string& host);
 bool IsTrustedDynamicPortalHost(const std::string& candidate_host, const Config& cfg);
 bool HasDrComPortalFingerprint(const std::string& html);
+bool ParseDrComLogoutResponse(int status, const std::string& raw_body, std::string* out_reason = nullptr);
 bool IsDeterministicAuthFailure(const std::string& msg, const std::string& raw_html);
 std::string MaskUsername(const std::string& u);
 std::string MaskMac(const std::string& mac);
 std::string SanitizeLogLineForExport(const std::string& line, const std::string& username);
 std::vector<uint8_t> BuildDnsQueryPacket(const std::string& host, uint16_t tx_id);
-bool ParseDnsARecordResponse(const uint8_t* data, size_t len, uint16_t expected_tx_id, std::string& out_ip);
+bool ParseDnsARecordResponse(const uint8_t* data, size_t len, uint16_t expected_tx_id,
+                             std::string& out_ip, const std::string& expected_host = "");
 
 // Logging
 void WriteLog(const std::string& msg, const char* level = "INFO");
@@ -222,7 +235,7 @@ void RequestDaemonCheckNow(bool force_login);
 void NotifySystemResume();
 void ClearAuthPause();
 void EnqueueUiWorkerTask(std::function<void()> task);
-void StopDaemon();
+bool StopDaemon();
 RuntimeSnapshot GetCurrentSnapshot();
 
 // Build JSON payload for WebView2 UI
@@ -239,6 +252,7 @@ struct UpdateManifest {
     uint64_t size = 0;
     std::string notes;
     std::string signature_hex;
+    std::string signature_v2_hex;
 };
 
 struct UpdateCheckResult {
@@ -259,7 +273,9 @@ struct UpdateApplyResult {
 
 int CompareSemVer(const std::string& a, const std::string& b);
 bool IsSafeHttpsUrl(const std::string& url);
+bool IsOfficialReleaseUrl(const std::string& url);
 std::string BuildCanonicalUpdatePayload(const std::string& version, const std::string& sha256_lower, uint64_t size);
+std::string BuildCanonicalUpdatePayloadV2(const UpdateManifest& m);
 bool ComputeSha256Hex(const uint8_t* data, size_t len, std::string& out_hex);
 bool ComputeFileSha256Hex(const std::wstring& path, std::string& out_hex, uint64_t* out_size = nullptr);
 bool VerifyUpdateSignatureHex(const std::string& payload, const std::string& sig_hex,
@@ -277,9 +293,13 @@ UpdateCheckResult CheckForUpdate(bool manual = false);
 using UpdateProgressCallback = std::function<void(int percent, const std::string& stage_text)>;
 UpdateApplyResult DownloadVerifyAndPrepareUpdate(const UpdateManifest& m,
                                                  std::wstring& out_staged_path,
-                                                 UpdateProgressCallback on_progress = nullptr);
+                                                 UpdateProgressCallback on_progress = nullptr,
+                                                 HANDLE* out_lock_handle = nullptr);
+bool RenameLockedFileByHandle(HANDLE hFile, const std::wstring& new_full_path,
+                              bool replace_if_exists, DWORD* out_err = nullptr);
 bool SwapAndLaunchUpdatedExe(const std::wstring& staged_new_path,
                              const std::wstring& target_exe_path,
-                             std::string& out_err);
+                             std::string& out_err,
+                             HANDLE* in_out_lock_handle = nullptr);
 
 } // namespace bistulink

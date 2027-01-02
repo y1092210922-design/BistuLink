@@ -379,10 +379,58 @@ ProbeResult ProbePortal(const std::string& portal_url, int default_port, int fal
     return pr;
 }
 
+bool ParseDrComLogoutResponse(int status, const std::string& raw_body, std::string* out_reason) {
+    if (out_reason) out_reason->clear();
+    if (status < 200 || status >= 300) {
+        if (out_reason) *out_reason = "HTTP " + std::to_string(status);
+        return false;
+    }
+    std::map<std::string, std::string> jkv;
+    if (detail::ParseJsonpObject(raw_body, jkv) && jkv.count("result") && !jkv["result"].empty()) {
+        std::string r = detail::ToLowerAscii(detail::Trim(jkv["result"]));
+        std::string m = jkv.count("msg") ? detail::Trim(jkv["msg"]) : "";
+        if (r == "1" || r == "true") {
+            if (out_reason) *out_reason = m.empty() ? "网关确认已注销" : m;
+            return true;
+        }
+        if (out_reason) *out_reason = m.empty() ? ("网关返回失败 result=" + r) : m;
+        return false;
+    }
+
+    if (raw_body.empty()) {
+        if (out_reason) *out_reason = "网关返回空应答";
+        return false;
+    }
+
+    // 经典 Dr.COM /F.htm 或纯 HTML 注销应答解析：先判明确错误词，防错误页夹带 logout 字样造成假注销
+    if (detail::ContainsI(raw_body, "404") || detail::ContainsI(raw_body, "not found") ||
+        detail::ContainsI(raw_body, "error") || detail::ContainsI(raw_body, "failed") ||
+        detail::ContainsI(raw_body, "失败") || detail::ContainsI(raw_body, "错误") ||
+        detail::ContainsI(raw_body, "未登录")) {
+        if (out_reason) *out_reason = detail::FormatResponsePreview(raw_body, 80);
+        return false;
+    }
+    if (detail::ContainsI(raw_body, "注销成功") || detail::ContainsI(raw_body, "下线成功") ||
+        detail::ContainsI(raw_body, "已注销") || detail::ContainsI(raw_body, "msg=14") ||
+        detail::ContainsI(raw_body, "dr.comwebloginid_0") ||
+        (detail::ContainsI(raw_body, "logout") && detail::ContainsI(raw_body, "success"))) {
+        if (out_reason) *out_reason = "网关已确认注销下线";
+        return true;
+    }
+    if (out_reason) *out_reason = "未识别的注销应答：" + detail::FormatResponsePreview(raw_body, 60);
+    return false;
+}
+
 ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiProbeResult* reused_ncsi) {
     std::lock_guard<std::mutex> auth_lk(detail::g_auth_mutex);
 
     ActionResult ar;
+    if (!force_login && detail::g_manual_logout_pause_active.load()) {
+        ar.ok = false;
+        ar.message = "已手动注销校园网，本次自动认证已中止。";
+        return ar;
+    }
+
     NetIdentity nic = GetActiveCampusIdentity();
     if (!nic.has_valid_ip) {
         ar.ok = false;
@@ -471,7 +519,35 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
         return ar;
     }
 
-    // 仅在严格通过 Dr.COM 指纹校验后，才将门户真实 IP 落盘至 7 天缓存
+    // 网段二次核验（防热点克隆 Dr.COM 页面 + DNS 投毒）：
+    // 默认 BISTU 预设下，若门户主机不在用户显式白名单，且解析出的门户 IP 不在 10.x / 172.16-31.x 校园私网（如 192.168.x.x 或公网），
+    // 或客户端出口不在校园网段而门户指向 192.168.x.x，则拦截交由用户二次确认
+    if (!detail::IsLoopbackTestMode() && eff_pu.valid && detail::ToLowerAscii(eff_cfg.preset) == "bistu" &&
+        !st.portal_ip.empty()) {
+        std::string host_low = detail::ToLowerAscii(eff_pu.host);
+        bool explicitly_trusted = false;
+        for (const auto& th : eff_cfg.trusted_portal_hosts) {
+            if (detail::ToLowerAscii(detail::Trim(th)) == host_low) {
+                explicitly_trusted = true;
+                break;
+            }
+        }
+        int po[4]{};
+        bool portal_is_campus_private = detail::ParseIpv4Octets(st.portal_ip, po) &&
+                                        (po[0] == 10 || (po[0] == 172 && po[1] >= 16 && po[1] <= 31));
+        if (!explicitly_trusted && !portal_is_campus_private) {
+            ar.ok = false;
+            ar.untrusted_portal = true;
+            ar.untrusted_host = eff_pu.host;
+            ar.untrusted_url = eff_cfg.portal_url;
+            ar.message = "门户 " + eff_pu.host + " 解析至非校园网段 IP (" + st.portal_ip +
+                         ")，疑似公共热点克隆/投毒，已拦截提交凭据。";
+            WriteLog(ar.message, "WARN");
+            return ar;
+        }
+    }
+
+    // 仅在严格通过 Dr.COM 指纹与网段核验后，才将门户真实 IP 落盘至 7 天缓存
     if (eff_pu.valid && !st.portal_ip.empty() && !st.used_cache) {
         detail::SaveCachedPortalIp(eff_pu.host, st.portal_ip);
     }
@@ -512,11 +588,19 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
         g_hijack_after_ok_streak.store(0);
     }
 
+    if (!force_login && detail::g_manual_logout_pause_active.load()) {
+        ar.ok = false;
+        ar.message = "已手动注销校园网，本次自动认证已中止。";
+        return ar;
+    }
+
+    std::string enc_pwd = detail::UrlEncode(eff_cfg.password.str());
     std::string q = "user_account=" + detail::UrlEncode(user) +
-                    "&user_password=" + detail::UrlEncode(eff_cfg.password.str()) +
+                    "&user_password=" + enc_pwd +
                     "&wlan_user_ip=" + detail::UrlEncode(nic.ip) +
                     "&wlan_user_mac=" + nic.mac +
                     "&jsVersion=4.X&callback=" + cb;
+    if (!enc_pwd.empty()) SecureZeroMemory(&enc_pwd[0], enc_pwd.size());
     if (!st.challenge.empty()) q += "&" + st.challenge;
     std::string login_url = detail::BuildEndpointUrl("http", auth.connect_host, auth.port, "/eportal/portal/login?" + q);
 
@@ -546,11 +630,18 @@ ActionResult CheckOrConnectOnce(const Config& cfg, bool force_login, const NcsiP
     }
 
     if (used_modern && (res.status == 404 || (code == -1 && (detail::ContainsI(msg, "404") || detail::ContainsI(msg, "not found"))))) {
+        if (!force_login && detail::g_manual_logout_pause_active.load()) {
+            ar.ok = false;
+            ar.message = "已手动注销校园网，本次自动认证已中止。";
+            return ar;
+        }
         std::string lp = "/eportal/?c=ACSetting&a=Login";
         if (!st.challenge.empty()) lp += "&" + st.challenge;
         std::string lurl = detail::BuildEndpointUrl("http", auth.connect_host, auth.port, lp);
-        std::string body = "DDDDD=" + detail::UrlEncode(user) + "&upass=" + detail::UrlEncode(eff_cfg.password.str()) +
+        std::string enc_pwd2 = detail::UrlEncode(eff_cfg.password.str());
+        std::string body = "DDDDD=" + detail::UrlEncode(user) + "&upass=" + enc_pwd2 +
                            "&R1=0&R2=0&R3=0&R6=0&para=00&0MKKey=123456&buttonClicked=&redirect_url=&err_flag=&username=&password=&user=&cmd=&Login=";
+        if (!enc_pwd2.empty()) SecureZeroMemory(&enc_pwd2[0], enc_pwd2.size());
         std::string body_gbk = detail::Utf8ToGbk(body);
         if (!body.empty()) SecureZeroMemory(&body[0], body.size());
         detail::HttpResult r2 = detail::InvokeDirectHttp(lurl, "POST", body_gbk,
@@ -647,14 +738,40 @@ ActionResult LogoutOnce(const Config& cfg) {
 
     WriteLog("用户主动发起校园网注销: http://" + auth.host + ":" + std::to_string(auth.port) + "/eportal/portal/logout");
     detail::HttpResult res = detail::InvokeDirectHttp(logout_url, "GET", "", "", cfg.portal_url, hdr, 6000, true);
-    if (res.status > 0) {
+
+    std::string logout_reason;
+    bool logout_ok = (res.status > 0 && ParseDrComLogoutResponse(res.status, res.raw, &logout_reason));
+
+    // 兼容老版 Dr.COM 门户：ePortal 4.0 注销接口 404 时依次回退 /eportal/?c=ACSetting&a=Logout 与 /F.htm
+    if (!logout_ok && res.status == 404) {
+        std::string ac_url = detail::BuildEndpointUrl("http", auth.connect_host, auth.port, "/eportal/?c=ACSetting&a=Logout");
+        detail::HttpResult r_ac = detail::InvokeDirectHttp(ac_url, "GET", "", "", cfg.portal_url, hdr, 6000, true);
+        if (r_ac.status > 0) {
+            res = std::move(r_ac);
+            logout_ok = ParseDrComLogoutResponse(res.status, res.raw, &logout_reason);
+        }
+        if (!logout_ok && res.status == 404) {
+            std::string classic_url = detail::BuildEndpointUrl("http", auth.connect_host, auth.port, "/F.htm");
+            detail::HttpResult r2 = detail::InvokeDirectHttp(classic_url, "GET", "", "", cfg.portal_url, hdr, 6000, true);
+            if (r2.status > 0) {
+                res = std::move(r2);
+                logout_ok = ParseDrComLogoutResponse(res.status, res.raw, &logout_reason);
+            }
+        }
+    }
+
+    if (logout_ok) {
+        // 仍在持有 g_auth_mutex 锁内同步置位手动注销暂停标志，彻底消除放锁交接间隙导致的复活顶号
+        detail::g_manual_logout_pause_active.store(true);
         g_hijack_after_ok_streak.store(0);
         ar.ok = true;
-        ar.message = "已向校园网网关发送注销下线请求（" + nic.adapter_name + " · " + nic.ip + "）。";
+        ar.message = "已注销校园网（" + nic.adapter_name + " · " + nic.ip +
+                     (logout_reason.empty() ? "" : (" · " + logout_reason)) + "）。";
         WriteLog(ar.message);
     } else {
         ar.ok = false;
-        ar.message = "发送注销请求失败（" + res.error + "）。";
+        std::string err_detail = !logout_reason.empty() ? logout_reason : (!res.error.empty() ? res.error : "网关未确认注销");
+        ar.message = "注销失败（" + err_detail + "）。";
         WriteLog(ar.message, "WARN");
     }
     return ar;

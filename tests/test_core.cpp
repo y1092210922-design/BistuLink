@@ -132,15 +132,20 @@ void TestDnsPacketBuildAndParse() {
     resp.insert(resp.end(), std::begin(ans), std::end(ans));
 
     std::string ip;
-    Check(ParseDnsARecordResponse(resp.data(), resp.size(), 0x1234, ip) && ip == "223.5.5.5",
-          "ParseDnsARecordResponse extracts real A record");
+    Check(ParseDnsARecordResponse(resp.data(), resp.size(), 0x1234, ip, "www.aliyun.com") && ip == "223.5.5.5",
+          "ParseDnsARecordResponse extracts real A record with QNAME verification");
+    Check(ParseDnsARecordResponse(resp.data(), resp.size(), 0x1234, ip, "WWW.ALIYUN.COM.") && ip == "223.5.5.5",
+          "ParseDnsARecordResponse QNAME check is case-insensitive and strips trailing dot");
+    std::string mismatch_ip;
+    Check(!ParseDnsARecordResponse(resp.data(), resp.size(), 0x1234, mismatch_ip, "lan.bistu.edu.cn"),
+          "ParseDnsARecordResponse rejects mismatched QNAME response");
 
     resp[resp.size() - 4] = 198;
     resp[resp.size() - 3] = 18;
     resp[resp.size() - 2] = 0;
     resp[resp.size() - 1] = 12;
     std::string fake_ip;
-    Check(!ParseDnsARecordResponse(resp.data(), resp.size(), 0x1234, fake_ip),
+    Check(!ParseDnsARecordResponse(resp.data(), resp.size(), 0x1234, fake_ip, "www.aliyun.com"),
           "ParseDnsARecordResponse rejects Fake-IP 198.18.x.x");
 }
 
@@ -446,10 +451,8 @@ void TestLoopbackIntegrationFlows(const std::wstring& test_dir) {
         cfg.port = srv.port();
         cfg.port_fallback = 0;
 
-        // 1) 登录接口返回 302 跳转时拒绝跟随，/steal 零命中
+        // 1) 登录接口返回 302 跳转时拒绝跟随，/steal 零命中（走真实 CheckOrConnectOnce 主链路 + InvokeDirectHttp）
         return_login_302.store(true);
-        // 避免 TestOnline 耗时，让 302 响应在测试里验证 no_redirect（注意此时未触发确定性错密码会进入 3.5s 放行窗口；
-        // 因此直接用 InvokeDirectHttp 验证登录接口 no_redirect=true 同样更快，再走 CheckOrConnectOnce 验经典 POST 回退）
         detail::HttpResult r302 = detail::InvokeDirectHttp(
             "http://127.0.0.1:" + std::to_string(srv.port()) + "/eportal/portal/login?user_password=123",
             "GET", "", "", "", "", 2000, true);
@@ -468,23 +471,56 @@ void TestLoopbackIntegrationFlows(const std::wstring& test_dir) {
         Check(rch.status == 200 && rch.raw == "Hello Bistu",
               "[AUD-10] Zero-copy incremental chunked HTTP response parsing");
 
+        // 4) 手动注销暂停后，锁后复检必须直接中止非强制自动认证（零发包防复活顶号）
+        PauseAuthByUser("已手动注销校园网测试");
+        RuntimeSnapshot snap = GetCurrentSnapshot();
+        Check(snap.state == ConnState::Offline && snap.auth_paused &&
+                  snap.auth_pause_kind == AuthPauseKind::ManualLogout && snap.state_text == "已手动注销",
+              "[AUD-02] PauseAuthByUser sets ManualLogout enum and Offline snapshot");
+
+        int before_hits = post_hits.load();
+        ActionResult paused_ar = CheckOrConnectOnce(cfg, false);
+        Check(!paused_ar.ok && post_hits.load() == before_hits,
+              "CheckOrConnectOnce aborts auto-connect after lock when ManualLogout pause is active");
+        detail::g_manual_logout_pause_active.store(false);
+
         srv.Stop();
     }
 
-    // 场景 E: 手动注销后立即暂停自动重连并同步快照 [AUD-02]
+    // 场景 E: 注销应答真实解析与门户主机名校验
     {
-        PauseAuthByUser("已手动注销校园网测试");
-        RuntimeSnapshot snap = GetCurrentSnapshot();
-        Check(snap.state == ConnState::Offline && snap.auth_paused && snap.state_text == "已手动注销",
-              "[AUD-02] PauseAuthByUser immediately transitions snapshot to paused Offline");
+        std::string rsn;
+        Check(ParseDrComLogoutResponse(200, "cb1234({\"result\":\"1\",\"msg\":\"注销成功\"})", &rsn),
+              "Logout parser accepts JSONP result=1");
+        Check(!ParseDrComLogoutResponse(200, "cb1234({\"result\":\"0\",\"msg\":\"用户不在线\"})", &rsn),
+              "Logout parser rejects JSONP result=0");
+        Check(!ParseDrComLogoutResponse(404, "Not Found", &rsn),
+              "Logout parser rejects HTTP 404");
+        Check(!ParseDrComLogoutResponse(500, "Internal Server Error", &rsn),
+              "Logout parser rejects HTTP 500");
+        Check(ParseDrComLogoutResponse(200, "<html>Dr.COMWebLoginID_0.htm 已注销</html>", &rsn),
+              "Logout parser accepts classic /F.htm logout confirmation");
+        Check(!ParseDrComLogoutResponse(200, "<html>logout success error failed</html>", &rsn),
+              "Logout parser prioritizes error keywords over success keywords");
+        Check(!ParseDrComLogoutResponse(200, "<html>welcome coffee portal</html>", &rsn),
+              "Logout parser rejects unknown non-logout HTML");
+
+        Check(IsSafePortalHostName("lan.bistu.edu.cn"), "IsSafePortalHostName accepts valid domain");
+        Check(IsSafePortalHostName("10.144.0.3"), "IsSafePortalHostName accepts valid IPv4");
+        Check(!IsSafePortalHostName("evil.com/login"), "IsSafePortalHostName rejects path slash");
+        Check(!IsSafePortalHostName("bad host"), "IsSafePortalHostName rejects whitespace");
+        Check(!IsSafePortalHostName(""), "IsSafePortalHostName rejects empty");
     }
 
     detail::SetLoopbackTestMode(false);
 }
 
-bool GenerateTestEcdsaKeyAndSign(const std::string& payload, std::string& out_pub_xy_hex, std::string& out_sig_hex) {
+bool GenerateTestEcdsaKeyAndSignPair(const std::string& payload1, const std::string& payload2,
+                                     std::string& out_pub_xy_hex,
+                                     std::string& out_sig1_hex, std::string& out_sig2_hex) {
     out_pub_xy_hex.clear();
-    out_sig_hex.clear();
+    out_sig1_hex.clear();
+    out_sig2_hex.clear();
     auto to_hex = [](const uint8_t* p, size_t n) {
         static const char kH[] = "0123456789abcdef";
         std::string r;
@@ -496,14 +532,22 @@ bool GenerateTestEcdsaKeyAndSign(const std::string& payload, std::string& out_pu
         return r;
     };
 
-    std::string sha_hex;
-    if (!ComputeSha256Hex(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), sha_hex)) return false;
-    uint8_t digest[32]{};
-    for (size_t i = 0; i < 32; ++i) {
-        unsigned int b = 0;
-        sscanf_s(sha_hex.c_str() + i * 2, "%2x", &b);
-        digest[i] = static_cast<uint8_t>(b);
-    }
+    auto sign_one = [&](BCRYPT_KEY_HANDLE hKey, const std::string& payload, std::string& out_sig) -> bool {
+        std::string sha_hex;
+        if (!ComputeSha256Hex(reinterpret_cast<const uint8_t*>(payload.data()), payload.size(), sha_hex)) return false;
+        uint8_t digest[32]{};
+        for (size_t i = 0; i < 32; ++i) {
+            unsigned int b = 0;
+            sscanf_s(sha_hex.c_str() + i * 2, "%2x", &b);
+            digest[i] = static_cast<uint8_t>(b);
+        }
+        ULONG cb_sig = 0;
+        if (BCryptSignHash(hKey, nullptr, digest, 32, nullptr, 0, &cb_sig, 0) != 0 || cb_sig != 64) return false;
+        std::vector<uint8_t> sig(cb_sig);
+        if (BCryptSignHash(hKey, nullptr, digest, 32, sig.data(), cb_sig, &cb_sig, 0) != 0) return false;
+        out_sig = to_hex(sig.data(), cb_sig);
+        return true;
+    };
 
     BCRYPT_ALG_HANDLE hAlg = nullptr;
     BCRYPT_KEY_HANDLE hKey = nullptr;
@@ -515,14 +559,7 @@ bool GenerateTestEcdsaKeyAndSign(const std::string& payload, std::string& out_pu
                 std::vector<uint8_t> pub_blob(cb_pub);
                 if (BCryptExportKey(hKey, nullptr, BCRYPT_ECCPUBLIC_BLOB, pub_blob.data(), cb_pub, &cb_pub, 0) == 0) {
                     out_pub_xy_hex = to_hex(pub_blob.data() + 8, 64);
-                    ULONG cb_sig = 0;
-                    if (BCryptSignHash(hKey, nullptr, digest, 32, nullptr, 0, &cb_sig, 0) == 0 && cb_sig == 64) {
-                        std::vector<uint8_t> sig(cb_sig);
-                        if (BCryptSignHash(hKey, nullptr, digest, 32, sig.data(), cb_sig, &cb_sig, 0) == 0) {
-                            out_sig_hex = to_hex(sig.data(), cb_sig);
-                            ok = true;
-                        }
-                    }
+                    ok = sign_one(hKey, payload1, out_sig1_hex) && sign_one(hKey, payload2, out_sig2_hex);
                 }
             }
             BCryptDestroyKey(hKey);
@@ -538,12 +575,23 @@ void TestUpdaterCryptoAndManifest(const std::wstring& test_dir) {
     Check(CompareSemVer("1.1.1", "1.2.0") < 0, "SemVer: 1.1.1 < 1.2.0");
     Check(CompareSemVer("1.2.0", "1.10.0") < 0, "SemVer: 1.2.0 < 1.10.0");
     Check(CompareSemVer("v1.2.0", "1.2.0") == 0, "SemVer: v1.2.0 == 1.2.0");
-    Check(CompareSemVer("1.2.1", "1.2.0") > 0, "SemVer: 1.2.1 > 1.2.0");
+    Check(CompareSemVer("1.2.2", "1.2.1") > 0, "SemVer: 1.2.2 > 1.2.1");
 
     Check(IsSafeHttpsUrl("https://github.com/y1092210922-design/BistuLink/releases"), "Updater URL guard allows HTTPS");
     Check(!IsSafeHttpsUrl("http://github.com/x.exe"), "Updater URL guard blocks HTTP");
     Check(!IsSafeHttpsUrl("javascript:alert(1)"), "Updater URL guard blocks javascript:");
     Check(!IsSafeHttpsUrl("file:///C:/Windows/cmd.exe"), "Updater URL guard blocks file://");
+
+    Check(IsOfficialReleaseUrl("https://github.com/y1092210922-design/BistuLink/releases/tag/v1.2.2"),
+          "IsOfficialReleaseUrl accepts official GitHub tag URL");
+    Check(!IsOfficialReleaseUrl("https://evil.example/y1092210922-design/BistuLink/releases"),
+          "IsOfficialReleaseUrl rejects non-GitHub domain");
+    Check(!IsOfficialReleaseUrl("https://github.com/other-user/BistuLink/releases"),
+          "IsOfficialReleaseUrl rejects other GitHub repo");
+    Check(!IsOfficialReleaseUrl("https://github.com/y1092210922-design/BistuLink/../../evil"),
+          "IsOfficialReleaseUrl rejects path traversal");
+    Check(!IsOfficialReleaseUrl("https://github.com/y1092210922-design/BistuLink/@evil.com"),
+          "IsOfficialReleaseUrl rejects @ confusion");
 
     std::string sha_abc;
     Check(ComputeSha256Hex(reinterpret_cast<const uint8_t*>("abc"), 3, sha_abc) &&
@@ -552,9 +600,21 @@ void TestUpdaterCryptoAndManifest(const std::wstring& test_dir) {
 
     std::string fake_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     uint64_t fake_sz = 612352ULL;
-    std::string canonical = BuildCanonicalUpdatePayload("1.3.0", fake_sha, fake_sz);
-    std::string pub_hex, sig_hex;
-    Check(GenerateTestEcdsaKeyAndSign(canonical, pub_hex, sig_hex), "CNG ECDSA P-256 test keygen + sign");
+    UpdateManifest base_m;
+    base_m.valid = true;
+    base_m.version = "1.3.0";
+    base_m.release_url = "https://github.com/y1092210922-design/BistuLink/releases/tag/v1.3.0";
+    base_m.download_url = "https://github.com/y1092210922-design/BistuLink/releases/download/v1.3.0/BistuLink.exe";
+    base_m.mirror_url = "";
+    base_m.sha256 = fake_sha;
+    base_m.size = fake_sz;
+    base_m.notes = "测试版更新说明";
+
+    std::string canonical_v1 = BuildCanonicalUpdatePayload(base_m.version, base_m.sha256, base_m.size);
+    std::string canonical_v2 = BuildCanonicalUpdatePayloadV2(base_m);
+    std::string pub_hex, sig1_hex, sig2_hex;
+    Check(GenerateTestEcdsaKeyAndSignPair(canonical_v1, canonical_v2, pub_hex, sig1_hex, sig2_hex),
+          "CNG ECDSA P-256 test keygen + v1/v2 dual sign");
 
     std::string manifest_json =
         "{\n"
@@ -565,13 +625,39 @@ void TestUpdaterCryptoAndManifest(const std::wstring& test_dir) {
         "  \"sha256\": \"" + fake_sha + "\",\n"
         "  \"size\": " + std::to_string(fake_sz) + ",\n"
         "  \"notes\": \"测试版更新说明\",\n"
-        "  \"signature\": \"" + sig_hex + "\"\n"
+        "  \"signature\": \"" + sig1_hex + "\",\n"
+        "  \"signature_v2\": \"" + sig2_hex + "\"\n"
         "}\n";
 
     UpdateManifest m;
     std::string err;
     Check(ParseUpdateManifestJson(manifest_json, m, &err) && VerifyUpdateManifest(m, &err, pub_hex),
-          "Updater manifest parse + CNG ECDSA P-256 signature verify passes");
+          "Updater manifest parse + CNG ECDSA v1+v2 dual signature verify passes");
+
+    UpdateManifest missing_v2 = m;
+    missing_v2.signature_v2_hex.clear();
+    Check(!VerifyUpdateManifest(missing_v2, &err, pub_hex),
+          "Updater rejects manifest missing v2 full-field signature");
+
+    UpdateManifest tampered_release = m;
+    tampered_release.release_url = "https://github.com/y1092210922-design/BistuLink/releases/tag/v9.9.9";
+    Check(!VerifyUpdateManifest(tampered_release, &err, pub_hex),
+          "Updater v2 signature rejects tampered release_url");
+
+    UpdateManifest tampered_notes = m;
+    tampered_notes.notes = "请访问钓鱼网站下载";
+    Check(!VerifyUpdateManifest(tampered_notes, &err, pub_hex),
+          "Updater v2 signature rejects tampered notes");
+
+    UpdateManifest tampered_dl = m;
+    tampered_dl.download_url = "https://evil.example/BistuLink.exe";
+    Check(!VerifyUpdateManifest(tampered_dl, &err, pub_hex),
+          "Updater v2 signature rejects tampered download_url");
+
+    UpdateManifest tampered_size = m;
+    tampered_size.size = fake_sz + 16ULL; // 仍在合法 64KB..16MB 范围内，确保由签名拦截
+    Check(!VerifyUpdateManifest(tampered_size, &err, pub_hex),
+          "Updater signature rejects in-range tampered size");
 
     UpdateManifest tampered_ver = m;
     tampered_ver.version = "1.3.1";
@@ -581,17 +667,56 @@ void TestUpdaterCryptoAndManifest(const std::wstring& test_dir) {
     UpdateManifest tampered_sig = m;
     tampered_sig.signature_hex[0] = (tampered_sig.signature_hex[0] == 'a') ? 'b' : 'a';
     Check(!VerifyUpdateManifest(tampered_sig, &err, pub_hex),
-          "Updater rejects manifest with 1-char tampered signature");
+          "Updater rejects manifest with 1-char tampered v1 signature");
 
     UpdateManifest http_dl = m;
     http_dl.download_url = "http://evil.example/BistuLink.exe";
     Check(!VerifyUpdateManifest(http_dl, &err, pub_hex),
-          "Updater rejects non-HTTPS download URL even with valid signature");
+          "Updater rejects non-HTTPS download URL");
 
     UpdateManifest huge_m = m;
     huge_m.size = 50ULL * 1024ULL * 1024ULL;
     Check(!VerifyUpdateManifest(huge_m, &err, pub_hex),
           "Updater rejects oversized binary (> 16 MB)");
+
+    // 防 TOCTOU 路径掉包锁实测：GENERIC_READ | DELETE + 仅 FILE_SHARE_READ（不给写也不给删/改名），
+    // 外部无法写、无法 rename 掉包、无法 delete，但持锁句柄自身可用 FileRenameInfo 原子改名
+    std::wstring staged_test = test_dir + L"\\toctou.new";
+    std::wstring decoy_test = test_dir + L"\\toctou.decoy";
+    std::wstring moved_test = test_dir + L"\\toctou.exe";
+    detail::WriteFileAtomicUtf8(staged_test, "verified-binary-bytes");
+    HANDLE hLock = CreateFileW(staged_test.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(hLock != INVALID_HANDLE_VALUE, "TOCTOU anti-swap handle lock acquires cleanly");
+    if (hLock != INVALID_HANDLE_VALUE) {
+        HANDLE hTamper = CreateFileW(staged_test.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD tamper_err = GetLastError();
+        Check(hTamper == INVALID_HANDLE_VALUE && tamper_err == ERROR_SHARING_VIOLATION,
+              "TOCTOU lock blocks external write with ERROR_SHARING_VIOLATION");
+        if (hTamper != INVALID_HANDLE_VALUE) CloseHandle(hTamper);
+
+        BOOL ext_move = MoveFileExW(staged_test.c_str(), decoy_test.c_str(), MOVEFILE_REPLACE_EXISTING);
+        DWORD move_err = GetLastError();
+        Check(ext_move == 0 && move_err == ERROR_SHARING_VIOLATION,
+              "TOCTOU lock blocks external path-rename swap with ERROR_SHARING_VIOLATION");
+
+        BOOL ext_del = DeleteFileW(staged_test.c_str());
+        DWORD del_err = GetLastError();
+        Check(ext_del == 0 && del_err == ERROR_SHARING_VIOLATION,
+              "TOCTOU lock blocks external delete with ERROR_SHARING_VIOLATION");
+
+        DWORD ren_err = 0;
+        Check(RenameLockedFileByHandle(hLock, moved_test, true, &ren_err),
+              "TOCTOU lock permits atomic handle-based FileRenameInfo rename");
+        CloseHandle(hLock);
+
+        std::string renamed_bytes;
+        Check(detail::ReadFileBytes(moved_test, renamed_bytes) && renamed_bytes == "verified-binary-bytes",
+              "Handle-renamed binary preserves exact verified bytes");
+        DeleteFileW(moved_test.c_str());
+        DeleteFileW(decoy_test.c_str());
+    }
 
     // PE x64 头校验：当前测试进程 EXE 合法，纯文本文件非法
     wchar_t self_exe[MAX_PATH]{};

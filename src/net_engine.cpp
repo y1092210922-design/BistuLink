@@ -2,6 +2,7 @@
 
 #include "internal.h"
 
+#include <bcrypt.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include <netlistmgr.h>
@@ -20,6 +21,7 @@
 #include <map>
 #include <sstream>
 
+#pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
@@ -46,6 +48,21 @@ std::map<std::string, HostCacheEntry> g_cache_mem;
 std::atomic<bool> g_loopback_test_mode{false};
 std::mutex g_routing_host_mutex;
 std::string g_routing_portal_host = "lan.bistu.edu.cn";
+
+std::mutex g_winhttp_mutex;
+std::vector<HINTERNET> g_active_winhttp_handles;
+
+struct ScopedWinHttpSession {
+    HINTERNET h = nullptr;
+    explicit ScopedWinHttpSession(HINTERNET handle) : h(handle) {
+        if (h) detail::RegisterActiveWinHttpHandle(h);
+    }
+    ~ScopedWinHttpSession() {
+        if (h && detail::UnregisterActiveWinHttpHandle(h)) {
+            WinHttpCloseHandle(h);
+        }
+    }
+};
 
 bool IsLoopbackIpv4(const std::string& ip) {
     return ip == "127.0.0.1";
@@ -672,7 +689,8 @@ std::vector<uint8_t> BuildDnsQueryPacket(const std::string& host, uint16_t tx_id
     return pkt;
 }
 
-bool ParseDnsARecordResponse(const uint8_t* data, size_t len, uint16_t expected_tx_id, std::string& out_ip) {
+bool ParseDnsARecordResponse(const uint8_t* data, size_t len, uint16_t expected_tx_id,
+                             std::string& out_ip, const std::string& expected_host) {
     if (!data || len < 12) return false;
     uint16_t id = static_cast<uint16_t>((data[0] << 8) | data[1]);
     if (id != expected_tx_id) return false;
@@ -683,32 +701,66 @@ bool ParseDnsARecordResponse(const uint8_t* data, size_t len, uint16_t expected_
     uint16_t qdcount = static_cast<uint16_t>((data[4] << 8) | data[5]);
     uint16_t ancount = static_cast<uint16_t>((data[6] << 8) | data[7]);
     if (ancount == 0) return false;
+    if (!expected_host.empty() && qdcount == 0) return false;
 
-    auto skip_name = [&](size_t& off) -> bool {
-        int jumps = 0;
-        while (off < len) {
-            uint8_t l = data[off];
-            if (l == 0) { ++off; return true; }
-            if ((l & 0xC0) == 0xC0) {
-                if (off + 2 > len) return false;
-                off += 2;
+    auto decode_name = [&](size_t& off, std::string* out_name) -> bool {
+        if (out_name) out_name->clear();
+        size_t cur = off;
+        bool jumped = false;
+        int steps = 0;
+        while (cur < len) {
+            uint8_t l = data[cur];
+            if (l == 0) {
+                if (!jumped) off = cur + 1;
                 return true;
             }
+            if ((l & 0xC0) == 0xC0) {
+                if (cur + 2 > len) return false;
+                uint16_t ptr = static_cast<uint16_t>(((l & 0x3F) << 8) | data[cur + 1]);
+                if (ptr >= len) return false;
+                if (!jumped) {
+                    off = cur + 2;
+                    jumped = true;
+                }
+                cur = ptr;
+                if (++steps > 64) return false;
+                continue;
+            }
             if ((l & 0xC0) != 0) return false;
-            off += 1 + l;
-            if (++jumps > 64) return false;
+            if (cur + 1 + l > len) return false;
+            if (out_name) {
+                if (!out_name->empty()) out_name->push_back('.');
+                out_name->append(reinterpret_cast<const char*>(data + cur + 1), l);
+            }
+            cur += 1 + l;
+            if (++steps > 64) return false;
         }
         return false;
     };
 
+    std::string norm_expected = detail::ToLowerAscii(detail::Trim(expected_host));
+    while (!norm_expected.empty() && norm_expected.back() == '.') norm_expected.pop_back();
+
     size_t off = 12;
+    bool q_matched = norm_expected.empty();
     for (uint16_t q = 0; q < qdcount; ++q) {
-        if (!skip_name(off) || off + 4 > len) return false;
+        std::string qname;
+        if (!decode_name(off, norm_expected.empty() ? nullptr : &qname) || off + 4 > len) return false;
+        uint16_t qtype = static_cast<uint16_t>((data[off] << 8) | data[off + 1]);
+        uint16_t qclass = static_cast<uint16_t>((data[off + 2] << 8) | data[off + 3]);
         off += 4;
+        if (!norm_expected.empty() && q == 0) {
+            std::string lq = detail::ToLowerAscii(qname);
+            while (!lq.empty() && lq.back() == '.') lq.pop_back();
+            if (lq == norm_expected && qtype == 1 && qclass == 1) {
+                q_matched = true;
+            }
+        }
     }
+    if (!q_matched) return false;
 
     for (uint16_t a = 0; a < ancount; ++a) {
-        if (!skip_name(off) || off + 10 > len) return false;
+        if (!decode_name(off, nullptr) || off + 10 > len) return false;
         uint16_t rtype = static_cast<uint16_t>((data[off] << 8) | data[off + 1]);
         uint16_t rclass = static_cast<uint16_t>((data[off + 2] << 8) | data[off + 3]);
         uint16_t rdlen = static_cast<uint16_t>((data[off + 8] << 8) | data[off + 9]);
@@ -829,6 +881,32 @@ void ResetHostCacheForTest() {
     g_cache_mem.clear();
 }
 
+void RegisterActiveWinHttpHandle(void* handle) {
+    if (!handle) return;
+    std::lock_guard<std::mutex> lk(g_winhttp_mutex);
+    g_active_winhttp_handles.push_back(static_cast<HINTERNET>(handle));
+}
+
+bool UnregisterActiveWinHttpHandle(void* handle) {
+    if (!handle) return false;
+    std::lock_guard<std::mutex> lk(g_winhttp_mutex);
+    auto it = std::find(g_active_winhttp_handles.begin(), g_active_winhttp_handles.end(), static_cast<HINTERNET>(handle));
+    if (it == g_active_winhttp_handles.end()) return false;
+    g_active_winhttp_handles.erase(it);
+    return true;
+}
+
+void AbortActiveWinHttpHandles() {
+    std::vector<HINTERNET> to_close;
+    {
+        std::lock_guard<std::mutex> lk(g_winhttp_mutex);
+        to_close.swap(g_active_winhttp_handles);
+    }
+    for (HINTERNET h : to_close) {
+        if (h) WinHttpCloseHandle(h);
+    }
+}
+
 bool ResolveHostViaPhysicalDns(const std::string& host, const NetIdentity& nic, int timeout_ms, std::string& out_ip) {
     out_ip.clear();
     if (host.empty()) return false;
@@ -851,14 +929,17 @@ bool ResolveHostViaPhysicalDns(const std::string& host, const NetIdentity& nic, 
         add_unique("114.114.114.114");
 
         ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(std::max(800, timeout_ms));
-        uint16_t base_id = static_cast<uint16_t>((GetTickCount() ^ GetCurrentThreadId()) & 0xFFFF);
 
         for (size_t idx = 0; idx < servers.size() && idx < 4; ++idx) {
             int rem = RemainingMs(deadline);
-            if (rem <= 0) break;
+            if (rem <= 0 || g_shutdown_requested.load()) break;
             int per_try = std::min(rem, 900);
 
-            uint16_t tx_id = static_cast<uint16_t>(base_id + idx + 1);
+            uint16_t tx_id = 0;
+            if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&tx_id), sizeof(tx_id),
+                                BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0 || tx_id == 0) {
+                tx_id = static_cast<uint16_t>(((GetTickCount64() ^ GetCurrentThreadId() ^ (idx * 7919ULL)) & 0xFFFF) | 1);
+            }
             std::vector<uint8_t> query = BuildDnsQueryPacket(host, tx_id);
             if (query.empty()) break;
 
@@ -879,10 +960,24 @@ bool ResolveHostViaPhysicalDns(const std::string& host, const NetIdentity& nic, 
             sendto(s, reinterpret_cast<const char*>(query.data()), static_cast<int>(query.size()),
                    0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
 
-            if (SocketWait(s, false, per_try)) {
+            ULONGLONG try_deadline = GetTickCount64() + static_cast<ULONGLONG>(per_try);
+            while (!g_shutdown_requested.load()) {
+                int wait_ms = RemainingMs(try_deadline);
+                if (wait_ms <= 0) break;
+                if (!SocketWait(s, false, wait_ms)) break;
                 uint8_t rbuf[512]{};
-                int n = recvfrom(s, reinterpret_cast<char*>(rbuf), sizeof(rbuf), 0, nullptr, nullptr);
-                if (n > 12 && ParseDnsARecordResponse(rbuf, static_cast<size_t>(n), tx_id, out_ip)) {
+                sockaddr_in from{};
+                int from_len = sizeof(from);
+                int n = recvfrom(s, reinterpret_cast<char*>(rbuf), sizeof(rbuf), 0,
+                                 reinterpret_cast<sockaddr*>(&from), &from_len);
+                if (n <= 12) continue;
+                // 严格校验回包源 IP 与源端口(53)，防第三方伪造 UDP 回包
+                if (from.sin_family != AF_INET ||
+                    from.sin_addr.s_addr != dst.sin_addr.s_addr ||
+                    ntohs(from.sin_port) != 53) {
+                    continue;
+                }
+                if (ParseDnsARecordResponse(rbuf, static_cast<size_t>(n), tx_id, out_ip, host)) {
                     closesocket(s);
                     return true;
                 }
@@ -1178,13 +1273,13 @@ HttpResult InvokeDirectHttp(const std::string& url,
     HINTERNET hSession = WinHttpOpen(L"BistuLink/" BISTULINK_VERSION_WSTR, WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) { res.error = "WinHttpOpen failed"; return res; }
+    ScopedWinHttpSession session_guard(hSession);
     WinHttpSetTimeouts(hSession, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
     std::wstring wHost = Utf8ToWide(pu.host);
     HINTERNET hConnect = WinHttpConnect(hSession, wHost.c_str(), static_cast<INTERNET_PORT>(pu.port), 0);
     if (!hConnect) {
         res.error = "WinHttpConnect failed";
-        WinHttpCloseHandle(hSession);
         return res;
     }
 
@@ -1197,9 +1292,9 @@ HttpResult InvokeDirectHttp(const std::string& url,
     if (!hRequest) {
         res.error = "WinHttpOpenRequest failed";
         WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
         return res;
     }
+    ScopedWinHttpSession req_guard(hRequest);
 
     DWORD redir = no_redirect ? WINHTTP_OPTION_REDIRECT_POLICY_NEVER : WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
@@ -1218,9 +1313,7 @@ HttpResult InvokeDirectHttp(const std::string& url,
         !WinHttpReceiveResponse(hRequest, nullptr)) {
         res.win_err = GetLastError();
         res.error = "WinHTTP error " + std::to_string(res.win_err);
-        WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
         return res;
     }
 
@@ -1258,9 +1351,7 @@ HttpResult InvokeDirectHttp(const std::string& url,
     }
     res.raw = DecodeHttpBytes(raw_bytes, res.content_type);
 
-    WinHttpCloseHandle(hRequest);
     WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
     return res;
 }
 
@@ -1315,7 +1406,7 @@ std::string SanitizeSsidBytes(const uint8_t* data, size_t len) {
 
 bool FlushSystemDnsCache() {
     using DnsFlushFn = BOOL(WINAPI*)();
-    HMODULE hDns = LoadLibraryW(L"dnsapi.dll");
+    HMODULE hDns = LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!hDns) return false;
     auto fn = reinterpret_cast<DnsFlushFn>(GetProcAddress(hDns, "DnsFlushResolverCache"));
     bool ok = (fn != nullptr) && (fn() == TRUE);

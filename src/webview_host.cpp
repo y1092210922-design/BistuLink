@@ -266,7 +266,7 @@ bool WebViewHost::Attach(HWND parent_hwnd,
             }
             impl2->webview = wv;
 
-            // 锁定设置窗行为：禁右键菜单、禁缩放、禁开发者快捷键、禁宿主对象暴露、禁外部拖放
+            // 锁定设置窗行为：禁右键菜单、禁缩放、禁开发者与浏览器刷新快捷键(F5/Ctrl+R)、禁宿主对象暴露、禁外部拖放
             ICoreWebView2Settings* settings = nullptr;
             if (SUCCEEDED(wv->get_Settings(&settings)) && settings) {
                 settings->put_AreDefaultContextMenusEnabled(FALSE);
@@ -275,6 +275,11 @@ bool WebViewHost::Attach(HWND parent_hwnd,
                 settings->put_IsZoomControlEnabled(FALSE);
                 settings->put_AreDefaultScriptDialogsEnabled(FALSE);
                 settings->put_AreHostObjectsAllowed(FALSE);
+                ICoreWebView2Settings3* settings3 = nullptr;
+                if (SUCCEEDED(settings->QueryInterface(IID_PPV_ARGS(&settings3))) && settings3) {
+                    settings3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+                    settings3->Release();
+                }
                 settings->Release();
             }
 

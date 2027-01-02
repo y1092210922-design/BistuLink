@@ -81,24 +81,44 @@ def main() -> int:
     sha256_hex = hashlib.sha256(data).hexdigest().lower()
 
     version = args.version.lstrip("vV").strip()
-    canonical = f"BistuLink-Update-v1\nversion={version}\nsha256={sha256_hex}\nsize={size}".encode("utf-8")
-    sig_hex = sign_payload_cng(canonical, priv_blob, pub_blob)
+    release_url = f"https://github.com/{REPO}/releases/tag/v{version}"
+    download_url = f"https://github.com/{REPO}/releases/download/v{version}/BistuLink.exe"
+    mirror_url = args.mirror_url.strip()
+    notes = args.notes.strip()
+
+    # v1 签名保持向后兼容（确保 v1.2.0 / v1.2.1 老版本客户端可平滑升级）
+    canonical_v1 = f"BistuLink-Update-v1\nversion={version}\nsha256={sha256_hex}\nsize={size}".encode("utf-8")
+    sig_v1_hex = sign_payload_cng(canonical_v1, priv_blob, pub_blob)
+
+    # v2 全字段签名（覆盖 release_url / download_url / mirror_url / notes，防主分支或 CDN 篡改钓鱼）
+    canonical_v2 = (
+        f"BistuLink-Update-v2\n"
+        f"version={version}\n"
+        f"sha256={sha256_hex}\n"
+        f"size={size}\n"
+        f"download_url={download_url}\n"
+        f"mirror_url={mirror_url}\n"
+        f"release_url={release_url}\n"
+        f"notes={notes}"
+    ).encode("utf-8")
+    sig_v2_hex = sign_payload_cng(canonical_v2, priv_blob, pub_blob)
 
     manifest = {
         "version": version,
-        "release_url": f"https://github.com/{REPO}/releases/tag/v{version}",
-        "download_url": f"https://github.com/{REPO}/releases/download/v{version}/BistuLink.exe",
-        "mirror_url": args.mirror_url.strip(),
+        "release_url": release_url,
+        "download_url": download_url,
+        "mirror_url": mirror_url,
         "sha256": sha256_hex,
         "size": size,
-        "notes": args.notes.strip(),
-        "signature": sig_hex,
+        "notes": notes,
+        "signature": sig_v1_hex,
+        "signature_v2": sig_v2_hex,
     }
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
         f.write("\n")
 
-    print(f"[OK] Signed {args.out}: v{version} | {size} bytes | sha256={sha256_hex} | self-verify=PASS")
+    print(f"[OK] Signed {args.out}: v{version} | {size} bytes | sha256={sha256_hex} | v1+v2 self-verify=PASS")
     return 0
 
 
